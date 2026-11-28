@@ -182,7 +182,7 @@ class EscalationPolicyTest {
         List<Citation> enrichedCitations = List.of(
                 new Citation(
                         "[Eng] Backend Deployment Pipeline Architecture",
-                        "[https://company.sharepoint.com/docs/pipeline](https://company.sharepoint.com/docs/pipeline)",
+                        "https://company.sharepoint.com/docs/pipeline",
                         "backend_deployment_pipeline_architecture.md",
                         "123e4567-e89b-12d3-a456-426614174000",
                         0.94
@@ -274,7 +274,7 @@ class EscalationPolicyTest {
         List<Citation> enrichedCitations = List.of(
                 new Citation(
                         "Partial Guide",
-                        "[https://company.sharepoint.com/docs/partial](https://company.sharepoint.com/docs/partial)",
+                        "https://company.sharepoint.com/docs/partial",
                         "doc-partial",
                         "987e6543-e21b-12d3-a456-426614174999",
                         0.55
