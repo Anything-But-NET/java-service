@@ -62,6 +62,8 @@ import static org.mockito.Mockito.when;
 class EscalationPolicyTest {
 
     private static final UUID PROMPT_VERSION_ID = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
+    private static final String PRE_CONFIRMATION_ESCALATED_REPLY =
+            "I couldn't find a confident answer in the knowledge base. I have created a support ticket for an expert to assist you.";
 
     private MutableClock clock;
     private RagHttpClient ragHttpClient;
@@ -112,6 +114,12 @@ class EscalationPolicyTest {
                 return Optional.of(draft);
             }
             return Optional.empty();
+        });
+        when(draftRepo.deleteExpired(any(Instant.class))).thenAnswer(inv -> {
+            Instant now = inv.getArgument(0);
+            int before = draftStore.size();
+            draftStore.entrySet().removeIf(entry -> !entry.getValue().getExpiresAt().isAfter(now));
+            return before - draftStore.size();
         });
         doAnswer(inv -> {
             EscalationDraft draft = inv.getArgument(0);
@@ -174,7 +182,7 @@ class EscalationPolicyTest {
         List<Citation> enrichedCitations = List.of(
                 new Citation(
                         "[Eng] Backend Deployment Pipeline Architecture",
-                        "https://company.sharepoint.com/docs/pipeline",
+                        "[https://company.sharepoint.com/docs/pipeline](https://company.sharepoint.com/docs/pipeline)",
                         "backend_deployment_pipeline_architecture.md",
                         "123e4567-e89b-12d3-a456-426614174000",
                         0.94
@@ -207,6 +215,9 @@ class EscalationPolicyTest {
         assertEquals(GenerationOutcome.ANSWERED, diag.getOutcome());
         assertNull(diag.getReasonCode());
 
+        // Core currently stores a 15m draft for ANSWER_GENERATED (Follow-Up #3),
+        // while never creating a persistent escalation ticket.
+        assertTrue(draftStore.containsKey(queryId));
         assertTrue(escalationStore.isEmpty(), "Answerable query must not create a persistent escalation ticket.");
         assertTrue(historyStore.isEmpty());
     }
@@ -223,9 +234,10 @@ class EscalationPolicyTest {
                 emptyQueryId, ChatChannel.SLACK, "emp@company.com", "How to connect to the corporate VPN?"
         ));
 
-        // Documented SCRUM-79 Defect #1: Core returns ESCALATED_TO_EXPERT copy pre-confirmation,
-        // while DB correctly persists SAFE_NO_ANSWER and 0 persistent tickets.
+        // Documented SCRUM-79 Defect #1: Core returns ESCALATED_TO_EXPERT status and ticket-created copy
+        // pre-confirmation, while DB correctly persists SAFE_NO_ANSWER and 0 persistent tickets.
         assertEquals(QuestionStatus.ESCALATED_TO_EXPERT, emptyResp.status());
+        assertEquals(PRE_CONFIRMATION_ESCALATED_REPLY, emptyResp.replyText());
         assertTrue(emptyResp.citations().isEmpty());
         assertEquals(GenerationOutcome.SAFE_NO_ANSWER, diagnosticsStore.get(emptyQueryId).getOutcome());
         assertEquals(QuestionOutcomeReasonCode.EMPTY_RETRIEVAL, diagnosticsStore.get(emptyQueryId).getReasonCode());
@@ -244,6 +256,7 @@ class EscalationPolicyTest {
         ));
 
         assertEquals(QuestionStatus.ESCALATED_TO_EXPERT, lowConfResp.status());
+        assertEquals(PRE_CONFIRMATION_ESCALATED_REPLY, lowConfResp.replyText());
         assertTrue(lowConfResp.citations().isEmpty());
         assertEquals(GenerationOutcome.SAFE_NO_ANSWER, diagnosticsStore.get(lowConfQueryId).getOutcome());
         assertEquals(QuestionOutcomeReasonCode.LOW_CONFIDENCE, diagnosticsStore.get(lowConfQueryId).getReasonCode());
@@ -261,7 +274,7 @@ class EscalationPolicyTest {
         List<Citation> enrichedCitations = List.of(
                 new Citation(
                         "Partial Guide",
-                        "https://company.sharepoint.com/docs/partial",
+                        "[https://company.sharepoint.com/docs/partial](https://company.sharepoint.com/docs/partial)",
                         "doc-partial",
                         "987e6543-e21b-12d3-a456-426614174999",
                         0.55
@@ -315,7 +328,7 @@ class EscalationPolicyTest {
     }
 
     @Test
-    void declinedOrExpiredConfirmationLeavesSafeNoAnswerAndZeroTickets() {
+    void expiredConfirmationAtExactTtlBoundaryLeavesSafeNoAnswerAndZeroTickets() {
         String queryId = "scrum79-GS-013";
         when(ragHttpClient.generateAnswer(any())).thenReturn(new RagRetrievalResponse(
                 queryId, GenerationStatus.EMPTY_RETRIEVAL, null, null, PROMPT_VERSION_ID, List.of()
@@ -325,12 +338,41 @@ class EscalationPolicyTest {
                 queryId, ChatChannel.SLACK, "emp@company.com", "What is the process for requesting a new laptop?"
         ));
 
-        // Simulate user ignoring/declining past the 15-minute confirmation window
-        clock.advance(EscalationService.DRAFT_TTL.plusSeconds(1));
+        // Exact 15m00s boundary (expires_at == now -> no longer strictly after now)
+        clock.advance(EscalationService.DRAFT_TTL);
 
         assertThrows(EscalationDraftExpiredException.class, () -> escalationService.createOrGet(queryId));
 
-        assertTrue(escalationStore.isEmpty(), "Expired/unconfirmed draft must never create a ticket.");
+        assertTrue(escalationStore.isEmpty(), "Expired draft at exact TTL boundary must never create a ticket.");
+        assertTrue(historyStore.isEmpty());
+        assertEquals(GenerationOutcome.SAFE_NO_ANSWER, diagnosticsStore.get(queryId).getOutcome());
+        assertEquals(QuestionOutcomeReasonCode.EMPTY_RETRIEVAL, diagnosticsStore.get(queryId).getReasonCode());
+    }
+
+    @Test
+    void declinedOrIgnoredEscalationNeverCreatesTicketAndPurgesDraftAfterTtl() {
+        String queryId = "scrum79-GS-017";
+        when(ragHttpClient.generateAnswer(any())).thenReturn(new RagRetrievalResponse(
+                queryId, GenerationStatus.EMPTY_RETRIEVAL, null, null, PROMPT_VERSION_ID, List.of()
+        ));
+
+        orchestrator.generateUserQuestions(new UserQuestionRequest(
+                queryId, ChatChannel.SLACK, "emp@company.com", "What are the guidelines for remote work during power outages?"
+        ));
+
+        // User declines or ignores the confirmation prompt (createOrGet is never invoked)
+        clock.advance(Duration.ofMinutes(5));
+        assertTrue(draftStore.containsKey(queryId));
+        assertTrue(escalationStore.isEmpty(), "No ticket may exist while confirmation is never sent.");
+        assertTrue(historyStore.isEmpty());
+        assertEquals(GenerationOutcome.SAFE_NO_ANSWER, diagnosticsStore.get(queryId).getOutcome());
+
+        // Once 15 minutes pass, scheduled draft purge removes the unused draft cleanly
+        clock.advance(Duration.ofMinutes(10));
+        escalationService.purgeExpiredDrafts();
+
+        assertFalse(draftStore.containsKey(queryId));
+        assertTrue(escalationStore.isEmpty());
         assertTrue(historyStore.isEmpty());
         assertEquals(GenerationOutcome.SAFE_NO_ANSWER, diagnosticsStore.get(queryId).getOutcome());
         assertEquals(QuestionOutcomeReasonCode.EMPTY_RETRIEVAL, diagnosticsStore.get(queryId).getReasonCode());
