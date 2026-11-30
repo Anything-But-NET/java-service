@@ -6,6 +6,7 @@ import com.anything_but_dotnet.copilot.dto.EscalationResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationDetail;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationItem;
+import com.anything_but_dotnet.copilot.dto.dashboard.DashboardAnalyticsDto.EscalationAnalyticsResponse;
 import com.anything_but_dotnet.copilot.entity.DashboardOperator;
 import com.anything_but_dotnet.copilot.entity.Escalation;
 import com.anything_but_dotnet.copilot.entity.EscalationDraft;
@@ -15,13 +16,13 @@ import com.anything_but_dotnet.copilot.exception.EscalationDraftExpiredException
 import com.anything_but_dotnet.copilot.exception.NotFoundException;
 import com.anything_but_dotnet.copilot.model.EscalationStatus;
 import com.anything_but_dotnet.copilot.model.GenerationOutcome;
+import com.anything_but_dotnet.copilot.model.ChatChannel;
 import com.anything_but_dotnet.copilot.repository.DashboardOperatorRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationDraftRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationStatusHistoryRepository;
 import com.anything_but_dotnet.copilot.repository.GenerationDiagnosticsRepository;
-import com.anything_but_dotnet.copilot.service.escalation.DatabaseQueueEscalationDestination;
-import com.anything_but_dotnet.copilot.service.escalation.EscalationDestinationResolver;
+import com.anything_but_dotnet.copilot.service.escalation.EscalationDestination;
 import com.anything_but_dotnet.copilot.service.escalation.EscalationRecordContext;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
@@ -29,7 +30,6 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.criteria.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
-import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -68,38 +68,8 @@ public class EscalationService {
     private final ObjectMapper objectMapper;
     private final TransactionOperations transactionOperations;
     private final EscalationProperties escalationProperties;
-    private final EscalationDestinationResolver destinationResolver;
+    private final EscalationDestination escalationDestination;
 
-    public EscalationService(
-            EscalationRepository escalationRepository,
-            EscalationDraftRepository draftRepository,
-            EscalationStatusHistoryRepository historyRepository,
-            GenerationDiagnosticsRepository diagnosticsRepository,
-            GenerationDiagnosticsService diagnosticsService,
-            DashboardOperatorRepository operatorRepository,
-            Clock clock,
-            ObjectMapper objectMapper,
-            TransactionOperations transactionOperations
-    ) {
-        this(
-                escalationRepository,
-                draftRepository,
-                historyRepository,
-                diagnosticsRepository,
-                diagnosticsService,
-                operatorRepository,
-                clock,
-                objectMapper,
-                transactionOperations,
-                new EscalationProperties(),
-                new EscalationDestinationResolver(
-                        new EscalationProperties(),
-                        List.of(new DatabaseQueueEscalationDestination())
-                )
-        );
-    }
-
-    @Autowired
     public EscalationService(
             EscalationRepository escalationRepository,
             EscalationDraftRepository draftRepository,
@@ -111,7 +81,7 @@ public class EscalationService {
             ObjectMapper objectMapper,
             TransactionOperations transactionOperations,
             EscalationProperties escalationProperties,
-            EscalationDestinationResolver destinationResolver
+            EscalationDestination escalationDestination
     ) {
         this.escalationRepository = escalationRepository;
         this.draftRepository = draftRepository;
@@ -123,7 +93,7 @@ public class EscalationService {
         this.objectMapper = objectMapper;
         this.transactionOperations = transactionOperations;
         this.escalationProperties = escalationProperties;
-        this.destinationResolver = destinationResolver;
+        this.escalationDestination = escalationDestination;
     }
 
     @Transactional
@@ -144,7 +114,7 @@ public class EscalationService {
                 questionText,
                 sourceRefsJson,
                 now,
-                now.plus(escalationProperties.getDraftTtl())
+                now.plus(escalationProperties.draftTtl())
         );
         draftRepository.save(draft);
     }
@@ -198,7 +168,7 @@ public class EscalationService {
         EscalationDraft draft = draftRepository.findByQueryIdAndExpiresAtAfter(queryId, now)
                 .orElseThrow(() -> new EscalationDraftExpiredException(
                         "Escalation confirmation window ("
-                                + formatDraftTtl(escalationProperties.getDraftTtl())
+                                + formatDraftTtl(escalationProperties.draftTtl())
                                 + ") has expired. Please ask your question again."
                 ));
 
@@ -240,15 +210,14 @@ public class EscalationService {
     }
 
     private void deliverToDestinationSafe(EscalationRecordContext context) {
-        var destination = destinationResolver.resolve();
         try {
-            destination.deliver(context);
+            escalationDestination.deliver(context);
         } catch (Exception ex) {
             logger.error(
                     "Escalation {} persisted for query_id={}, but delivery to destination '{}' failed.",
                     context.escalationId(),
                     context.queryId(),
-                    destination.destinationType(),
+                    escalationProperties.destination(),
                     ex
             );
         }
@@ -338,9 +307,7 @@ public class EscalationService {
         escalation.transitionTo(targetStatus, now);
         escalationRepository.save(escalation);
 
-        UUID operatorId = (operatorEmail != null && !operatorEmail.isBlank())
-                ? operatorRepository.findByEmail(operatorEmail).map(DashboardOperator::getId).orElse(null)
-                : null;
+        UUID operatorId = resolveOperatorId(operatorEmail);
 
         historyRepository.save(new EscalationStatusHistory(
                 UUID.randomUUID(),
@@ -353,6 +320,67 @@ public class EscalationService {
 
         GenerationDiagnostics diag = diagnosticsService.findByQueryId(escalation.getQueryId()).orElse(null);
         return EscalationItem.from(escalation, diag);
+    }
+
+    @Transactional
+    public EscalationDetail saveResponse(
+            UUID id,
+            String resolutionText,
+            EscalationStatus targetStatus,
+            String operatorEmail
+    ) {
+        if (targetStatus == EscalationStatus.CANCELLED) {
+            throw new IllegalArgumentException("Cannot save an expert response while cancelling an escalation.");
+        }
+        Escalation escalation = escalationRepository.findById(id)
+                .orElseThrow(() -> new NotFoundException("Escalation not found."));
+
+        EscalationStatus previousStatus = escalation.getStatus();
+        Instant now = Instant.now(clock);
+        UUID operatorId = resolveOperatorId(operatorEmail);
+
+        escalation.recordResponse(resolutionText, operatorId, targetStatus, now);
+        escalationRepository.save(escalation);
+
+        if (escalation.getStatus() != previousStatus) {
+            historyRepository.save(new EscalationStatusHistory(
+                    UUID.randomUUID(),
+                    escalation.getId(),
+                    previousStatus,
+                    escalation.getStatus(),
+                    operatorId,
+                    now
+            ));
+        }
+
+        GenerationDiagnostics diag = diagnosticsService.findByQueryId(escalation.getQueryId()).orElse(null);
+        List<EscalationStatusHistory> history = historyRepository.findByEscalationIdOrderByChangedAtAsc(id);
+        List<Citation> sourceReferences = deserializeSourceReferences(escalation.getSourceReferences());
+        return EscalationDetail.from(escalation, diag, sourceReferences, history);
+    }
+
+    @Transactional(readOnly = true)
+    public EscalationAnalyticsResponse getAnalytics(Instant from, Instant to, ChatChannel channel) {
+        if (from != null && to != null && from.isAfter(to)) {
+            throw new IllegalArgumentException("Query parameter 'from' must not be after 'to'.");
+        }
+        String channelFilter = channel != null ? channel.name() : null;
+        String json = escalationRepository.getAnalyticsJson(from, to, channelFilter);
+        if (json == null || json.isBlank()) {
+            return EscalationAnalyticsResponse.empty(from, to);
+        }
+        try {
+            return objectMapper.readValue(json, EscalationAnalyticsResponse.class)
+                    .withTimeRange(from, to);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to deserialize escalation analytics aggregation JSON.", e);
+        }
+    }
+
+    private UUID resolveOperatorId(String operatorEmail) {
+        return (operatorEmail != null && !operatorEmail.isBlank())
+                ? operatorRepository.findByEmail(operatorEmail).map(DashboardOperator::getId).orElse(null)
+                : null;
     }
 
     private String serializeSourceReferences(List<Citation> sourceReferences) {

@@ -10,6 +10,7 @@ import com.anything_but_dotnet.copilot.model.QuestionOutcomeReasonCode;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotNull;
+import jakarta.validation.constraints.Size;
 
 import java.time.Instant;
 import java.util.List;
@@ -41,6 +42,18 @@ public interface DashboardEscalationDto {
             @JsonProperty("status")
             EscalationStatus status,
 
+            @JsonProperty("resolution_id")
+            UUID resolutionId,
+
+            @JsonProperty("resolution_text")
+            String resolutionText,
+
+            @JsonProperty("resolution_updated_at")
+            Instant resolutionUpdatedAt,
+
+            @JsonProperty("resolved_by_operator_id")
+            UUID resolvedByOperatorId,
+
             @JsonProperty("channel")
             ChatChannel channel,
 
@@ -68,6 +81,10 @@ public interface DashboardEscalationDto {
                     escalation.getRequesterEmail(),
                     escalation.getQuestionText(),
                     escalation.getStatus(),
+                    escalation.getResolutionId(),
+                    escalation.getResolutionText(),
+                    escalation.getResolutionUpdatedAt(),
+                    escalation.getResolvedByOperatorId(),
                     diag != null ? diag.getChannel() : null,
                     diag != null ? diag.getReasonCode() : null,
                     diag != null ? diag.getConfidenceScore() : null,
@@ -133,6 +150,18 @@ public interface DashboardEscalationDto {
             @JsonProperty("status")
             EscalationStatus status,
 
+            @JsonProperty("resolution_id")
+            UUID resolutionId,
+
+            @JsonProperty("resolution_text")
+            String resolutionText,
+
+            @JsonProperty("resolution_updated_at")
+            Instant resolutionUpdatedAt,
+
+            @JsonProperty("resolved_by_operator_id")
+            UUID resolvedByOperatorId,
+
             @JsonProperty("channel")
             ChatChannel channel,
 
@@ -170,6 +199,10 @@ public interface DashboardEscalationDto {
                     escalation.getQuestionText(),
                     sourceReferences != null ? sourceReferences : List.of(),
                     escalation.getStatus(),
+                    escalation.getResolutionId(),
+                    escalation.getResolutionText(),
+                    escalation.getResolutionUpdatedAt(),
+                    escalation.getResolvedByOperatorId(),
                     diag != null ? diag.getChannel() : null,
                     diag != null ? diag.getReasonCode() : null,
                     diag != null ? diag.getConfidenceScore() : null,
@@ -183,6 +216,17 @@ public interface DashboardEscalationDto {
 
     record UpdateEscalationStatusRequest(
             @NotNull
+            @JsonProperty("status")
+            EscalationStatus status
+    ) {
+    }
+
+    record SaveEscalationResponseRequest(
+            @NotBlank
+            @Size(max = 20000)
+            @JsonProperty("resolution_text")
+            String resolutionText,
+
             @JsonProperty("status")
             EscalationStatus status
     ) {

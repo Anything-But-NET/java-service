@@ -6,6 +6,7 @@ import com.anything_but_dotnet.copilot.dto.EscalationResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationDetail;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationItem;
+import com.anything_but_dotnet.copilot.dto.dashboard.DashboardAnalyticsDto.EscalationAnalyticsResponse;
 import com.anything_but_dotnet.copilot.entity.DashboardOperator;
 import com.anything_but_dotnet.copilot.entity.Escalation;
 import com.anything_but_dotnet.copilot.entity.EscalationDraft;
@@ -23,7 +24,6 @@ import com.anything_but_dotnet.copilot.repository.EscalationRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationStatusHistoryRepository;
 import com.anything_but_dotnet.copilot.repository.GenerationDiagnosticsRepository;
 import com.anything_but_dotnet.copilot.service.escalation.EscalationDestination;
-import com.anything_but_dotnet.copilot.service.escalation.EscalationDestinationResolver;
 import com.anything_but_dotnet.copilot.service.escalation.EscalationRecordContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
@@ -40,6 +40,7 @@ import java.time.Clock;
 import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
+import java.time.LocalDate;
 import java.util.List;
 import java.util.Optional;
 import java.util.UUID;
@@ -56,6 +57,7 @@ class EscalationServiceTest {
     private GenerationDiagnosticsRepository diagnosticsRepository;
     private GenerationDiagnosticsService diagnosticsService;
     private DashboardOperatorRepository operatorRepository;
+    private EscalationDestination escalationDestination;
     private EscalationService service;
 
     private final Instant fixedInstant = Instant.parse("2026-11-23T10:15:30Z");
@@ -68,6 +70,7 @@ class EscalationServiceTest {
         diagnosticsRepository = mock(GenerationDiagnosticsRepository.class);
         diagnosticsService = mock(GenerationDiagnosticsService.class);
         operatorRepository = mock(DashboardOperatorRepository.class);
+        escalationDestination = mock(EscalationDestination.class);
         Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
         ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
@@ -80,7 +83,9 @@ class EscalationServiceTest {
                 operatorRepository,
                 clock,
                 objectMapper,
-                TransactionOperations.withoutTransaction()
+                TransactionOperations.withoutTransaction(),
+                EscalationProperties.defaults(),
+                escalationDestination
         );
     }
 
@@ -288,14 +293,18 @@ class EscalationServiceTest {
         EscalationItem inProgress = service.updateStatus(escalationId, EscalationStatus.IN_PROGRESS, "expert@company.com");
         assertEquals(EscalationStatus.IN_PROGRESS, inProgress.status());
         assertNull(inProgress.resolvedAt());
+        assertNull(inProgress.resolutionId());
 
         EscalationItem resolved = service.updateStatus(escalationId, EscalationStatus.RESOLVED, "expert@company.com");
         assertEquals(EscalationStatus.RESOLVED, resolved.status());
         assertEquals(fixedInstant, resolved.resolvedAt());
+        assertNotNull(resolved.resolutionId());
+        UUID stableResolutionId = resolved.resolutionId();
 
         EscalationItem closed = service.updateStatus(escalationId, EscalationStatus.CLOSED, "expert@company.com");
         assertEquals(EscalationStatus.CLOSED, closed.status());
         assertEquals(fixedInstant, closed.resolvedAt());
+        assertEquals(stableResolutionId, closed.resolutionId());
 
         ArgumentCaptor<EscalationStatusHistory> histCaptor = ArgumentCaptor.forClass(EscalationStatusHistory.class);
         verify(historyRepository, times(3)).save(histCaptor.capture());
@@ -421,34 +430,159 @@ class EscalationServiceTest {
     }
 
     @Test
-    void createOrGetDeliversFullQuestionContextToConfiguredDestinationOnce() {
-        EscalationProperties properties = new EscalationProperties();
-        properties.setDestination("custom-desk");
-        properties.setDraftTtl(Duration.ofMinutes(20));
+    void saveResponsePersistsDraftResolvesWithHistoryAndUpdatesResolvedAnswer() {
+        UUID escalationId = UUID.randomUUID();
+        UUID operatorId = UUID.randomUUID();
+        Escalation escalation = Escalation.createPending(
+                escalationId,
+                "req-answer",
+                "oleh.pona@company.com",
+                "How to request VPN?",
+                "[]",
+                fixedInstant.minusSeconds(120)
+        );
+        DashboardOperator operator = mock(DashboardOperator.class);
+        when(operator.getId()).thenReturn(operatorId);
 
-        EscalationDestination customDestination = mock(EscalationDestination.class);
-        when(customDestination.destinationType()).thenReturn("custom-desk");
-        EscalationDestinationResolver resolver = new EscalationDestinationResolver(
-                properties,
-                List.of(customDestination)
+        when(escalationRepository.findById(escalationId)).thenReturn(Optional.of(escalation));
+        when(operatorRepository.findByEmail("expert@company.com")).thenReturn(Optional.of(operator));
+        when(diagnosticsService.findByQueryId("req-answer")).thenReturn(Optional.empty());
+        when(historyRepository.findByEscalationIdOrderByChangedAtAsc(escalationId)).thenReturn(List.of());
+
+        EscalationDetail draft = service.saveResponse(
+                escalationId,
+                "  Draft answer: open IT portal.  ",
+                null,
+                "expert@company.com"
+        );
+        assertEquals("Draft answer: open IT portal.", draft.resolutionText());
+        assertEquals(EscalationStatus.PENDING, draft.status());
+        assertEquals(operatorId, draft.resolvedByOperatorId());
+        assertEquals(fixedInstant, draft.resolutionUpdatedAt());
+        assertNull(draft.resolvedAt());
+        assertNull(draft.resolutionId());
+        verify(historyRepository, never()).save(any());
+
+        EscalationDetail resolved = service.saveResponse(
+                escalationId,
+                "Open the IT portal and submit the VPN access form.",
+                EscalationStatus.RESOLVED,
+                "expert@company.com"
+        );
+        assertEquals("Open the IT portal and submit the VPN access form.", resolved.resolutionText());
+        assertEquals(EscalationStatus.RESOLVED, resolved.status());
+        assertEquals(fixedInstant, resolved.resolvedAt());
+        assertNotNull(resolved.resolutionId());
+        UUID stableResolutionId = resolved.resolutionId();
+
+        ArgumentCaptor<EscalationStatusHistory> histCaptor = ArgumentCaptor.forClass(EscalationStatusHistory.class);
+        verify(historyRepository, times(1)).save(histCaptor.capture());
+        assertEquals(EscalationStatus.PENDING, histCaptor.getValue().getFromStatus());
+        assertEquals(EscalationStatus.RESOLVED, histCaptor.getValue().getToStatus());
+        assertEquals(operatorId, histCaptor.getValue().getChangedByOperatorId());
+
+        EscalationDetail updatedResolved = service.saveResponse(
+                escalationId,
+                "Updated: submit the VPN access form and wait for IT approval.",
+                EscalationStatus.RESOLVED,
+                "expert@company.com"
+        );
+        assertEquals("Updated: submit the VPN access form and wait for IT approval.", updatedResolved.resolutionText());
+        assertEquals(EscalationStatus.RESOLVED, updatedResolved.status());
+        assertEquals(stableResolutionId, updatedResolved.resolutionId());
+        verify(historyRepository, times(1)).save(any());
+    }
+
+    @Test
+    void saveResponseRejectsBlankTextCancellingAndTerminalEscalations() {
+        UUID escalationId = UUID.randomUUID();
+        Escalation escalation = Escalation.createPending(
+                escalationId,
+                "req-invalid-answer",
+                "oleh.pona@company.com",
+                "Question?",
+                "[]",
+                fixedInstant.minusSeconds(60)
+        );
+        when(escalationRepository.findById(escalationId)).thenReturn(Optional.of(escalation));
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> service.saveResponse(escalationId, "   ", EscalationStatus.RESOLVED, "expert@company.com")
+        );
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> service.saveResponse(escalationId, "Valid answer", EscalationStatus.CANCELLED, "expert@company.com")
+        );
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> service.saveResponse(escalationId, "Valid answer", EscalationStatus.CLOSED, "expert@company.com")
+        );
+        assertNull(escalation.getResolutionText());
+        assertNull(escalation.getResolutionId());
+        assertNull(escalation.getResolutionUpdatedAt());
+
+        escalation.transitionTo(EscalationStatus.CANCELLED, fixedInstant);
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> service.saveResponse(escalationId, "Valid answer", null, "expert@company.com")
+        );
+        verify(escalationRepository, never()).save(any());
+    }
+
+    @Test
+    void getAnalyticsDeserializesJsonHandlesEmptyAndValidatesRange() {
+        Instant from = Instant.parse("2026-11-18T00:00:00Z");
+        Instant to = Instant.parse("2026-11-21T00:00:00Z");
+
+        assertThrows(
+                IllegalArgumentException.class,
+                () -> service.getAnalytics(to, from, ChatChannel.SLACK)
         );
 
-        Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
-        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
-        EscalationService configuredService = new EscalationService(
-                escalationRepository,
-                draftRepository,
-                historyRepository,
-                diagnosticsRepository,
-                diagnosticsService,
-                operatorRepository,
-                clock,
-                objectMapper,
-                TransactionOperations.withoutTransaction(),
-                properties,
-                resolver
-        );
+        String analyticsJson = """
+                {
+                  "total_escalations": 10,
+                  "status_counts": [
+                    {"status": "PENDING", "count": 4},
+                    {"status": "RESOLVED", "count": 6}
+                  ],
+                  "resolved_count": 6,
+                  "resolution_rate": 0.6,
+                  "avg_resolution_time_ms": 5400000.0,
+                  "p95_resolution_time_ms": 14400000.0,
+                  "daily_trend": [
+                    {"date": "2026-11-18", "total_escalations": 4, "resolved_count": 2},
+                    {"date": "2026-11-19", "total_escalations": 6, "resolved_count": 4}
+                  ]
+                }
+                """;
+        when(escalationRepository.getAnalyticsJson(from, to, "SLACK")).thenReturn(analyticsJson);
 
+        EscalationAnalyticsResponse analytics = service.getAnalytics(from, to, ChatChannel.SLACK);
+        assertEquals(from, analytics.from());
+        assertEquals(to, analytics.to());
+        assertEquals(10L, analytics.totalEscalations());
+        assertEquals(2, analytics.statusCounts().size());
+        assertEquals(EscalationStatus.PENDING, analytics.statusCounts().get(0).status());
+        assertEquals(6L, analytics.resolvedCount());
+        assertEquals(0.6, analytics.resolutionRate());
+        assertEquals(5400000.0, analytics.avgResolutionTimeMs());
+        assertEquals(14400000.0, analytics.p95ResolutionTimeMs());
+        assertEquals(2, analytics.dailyTrend().size());
+        assertEquals(LocalDate.of(2026, 11, 18), analytics.dailyTrend().get(0).date());
+
+        when(escalationRepository.getAnalyticsJson(from, to, null)).thenReturn(null);
+        EscalationAnalyticsResponse empty = service.getAnalytics(from, to, null);
+        assertEquals(0L, empty.totalEscalations());
+        assertEquals(0L, empty.resolvedCount());
+        assertNull(empty.resolutionRate());
+        assertTrue(empty.statusCounts().isEmpty());
+        assertTrue(empty.dailyTrend().isEmpty());
+    }
+
+    @Test
+    void createOrGetDeliversFullQuestionContextOnce() {
         GenerationDiagnostics diag = GenerationDiagnostics.safeNoAnswer(
                 UUID.randomUUID(), "req-ctx", ChatChannel.SLACK,
                 QuestionOutcomeReasonCode.LOW_CONFIDENCE, 0.34, 1100, null, fixedInstant.minusSeconds(15)
@@ -462,17 +596,17 @@ class EscalationServiceTest {
                 "How do I request VPN access?",
                 refsJson,
                 fixedInstant.minusSeconds(15),
-                fixedInstant.plusSeconds(1185)
+                fixedInstant.plusSeconds(885)
         );
 
         when(escalationRepository.findByQueryId("req-ctx")).thenReturn(Optional.empty());
         when(diagnosticsService.findByQueryId("req-ctx")).thenReturn(Optional.of(diag));
         when(draftRepository.findByQueryIdAndExpiresAtAfter("req-ctx", fixedInstant)).thenReturn(Optional.of(draft));
 
-        EscalationResponse firstResponse = configuredService.createOrGet("req-ctx");
+        EscalationResponse firstResponse = service.createOrGet("req-ctx");
 
         ArgumentCaptor<EscalationRecordContext> contextCaptor = ArgumentCaptor.forClass(EscalationRecordContext.class);
-        verify(customDestination, times(1)).deliver(contextCaptor.capture());
+        verify(escalationDestination, times(1)).deliver(contextCaptor.capture());
 
         EscalationRecordContext delivered = contextCaptor.getValue();
         assertEquals(firstResponse.escalationId(), delivered.escalationId());
@@ -496,20 +630,14 @@ class EscalationServiceTest {
         );
         when(escalationRepository.findByQueryId("req-ctx")).thenReturn(Optional.of(persisted));
 
-        EscalationResponse replayResponse = configuredService.createOrGet("req-ctx");
+        EscalationResponse replayResponse = service.createOrGet("req-ctx");
         assertEquals(firstResponse.escalationId(), replayResponse.escalationId());
-        verify(customDestination, times(1)).deliver(any());
+        verify(escalationDestination, times(1)).deliver(any());
     }
 
     @Test
     void saveDraftAndExpiredWindowRespectConfiguredDraftTtl() {
-        EscalationProperties properties = new EscalationProperties();
-        properties.setDraftTtl(Duration.ofMinutes(25));
-
-        EscalationDestination destination = mock(EscalationDestination.class);
-        when(destination.destinationType()).thenReturn(EscalationProperties.DEFAULT_DESTINATION);
-        EscalationDestinationResolver resolver = new EscalationDestinationResolver(properties, List.of(destination));
-
+        EscalationProperties properties = new EscalationProperties("database", Duration.ofMinutes(25));
         Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
         ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
         EscalationService configuredService = new EscalationService(
@@ -523,7 +651,7 @@ class EscalationServiceTest {
                 objectMapper,
                 TransactionOperations.withoutTransaction(),
                 properties,
-                resolver
+                escalationDestination
         );
 
         configuredService.saveDraft("req-ttl", "user@company.com", "Question?", List.of());
@@ -545,29 +673,19 @@ class EscalationServiceTest {
                 () -> configuredService.createOrGet("req-ttl")
         );
         assertTrue(ex.getMessage().contains("25m"));
-        verify(destination, never()).deliver(any());
+        verify(escalationDestination, never()).deliver(any());
     }
 
     @Test
     void createOrGetDeliversAfterTransactionAndReturnsPersistedRecordIfDestinationThrows() {
-        EscalationProperties properties = new EscalationProperties();
-        properties.setDestination("external-desk");
-
-        EscalationDestination failingDestination = mock(EscalationDestination.class);
-        when(failingDestination.destinationType()).thenReturn("external-desk");
         doThrow(new RuntimeException("External destination timeout"))
-                .when(failingDestination).deliver(any());
-
-        EscalationDestinationResolver resolver = new EscalationDestinationResolver(
-                properties,
-                List.of(failingDestination)
-        );
+                .when(escalationDestination).deliver(any());
 
         TransactionOperations trackingTx = mock(TransactionOperations.class);
         when(trackingTx.execute(any())).thenAnswer(inv -> {
             org.springframework.transaction.support.TransactionCallback<?> cb = inv.getArgument(0);
             Object result = cb.doInTransaction(null);
-            verify(failingDestination, never()).deliver(any());
+            verify(escalationDestination, never()).deliver(any());
             return result;
         });
 
@@ -583,8 +701,8 @@ class EscalationServiceTest {
                 clock,
                 objectMapper,
                 trackingTx,
-                properties,
-                resolver
+                EscalationProperties.defaults(),
+                escalationDestination
         );
 
         GenerationDiagnostics diag = GenerationDiagnostics.safeNoAnswer(
@@ -610,6 +728,6 @@ class EscalationServiceTest {
         assertEquals("req-dest-fail", response.queryId());
         assertEquals(EscalationStatus.PENDING, response.status());
         verify(escalationRepository).saveAndFlush(any(Escalation.class));
-        verify(failingDestination, times(1)).deliver(any(EscalationRecordContext.class));
+        verify(escalationDestination, times(1)).deliver(any(EscalationRecordContext.class));
     }
 }

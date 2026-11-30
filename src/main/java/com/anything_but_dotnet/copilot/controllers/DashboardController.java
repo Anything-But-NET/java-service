@@ -4,6 +4,7 @@ import com.anything_but_dotnet.copilot.dto.dashboard.DashboardAnalyticsDto.Quest
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationDetail;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationItem;
+import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.SaveEscalationResponseRequest;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.UpdateEscalationStatusRequest;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardLogDto.GenerationLogItem;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardLogDto.IngestionLogItem;
@@ -11,6 +12,7 @@ import com.anything_but_dotnet.copilot.dto.dashboard.DashboardResourceDto.Docume
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardResourceDto.OperatorItem;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardResourceDto.UpdateOperatorStatusRequest;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardResourceDto.UserAclItem;
+import com.anything_but_dotnet.copilot.dto.dashboard.DashboardAnalyticsDto.EscalationAnalyticsResponse;
 import com.anything_but_dotnet.copilot.model.ChatChannel;
 import com.anything_but_dotnet.copilot.model.ErrorCategory;
 import com.anything_but_dotnet.copilot.model.EscalationStatus;
@@ -28,6 +30,7 @@ import org.springframework.security.core.Authentication;
 import org.springframework.web.bind.annotation.GetMapping;
 import org.springframework.web.bind.annotation.PatchMapping;
 import org.springframework.web.bind.annotation.PathVariable;
+import org.springframework.web.bind.annotation.PutMapping;
 import org.springframework.web.bind.annotation.RequestBody;
 import org.springframework.web.bind.annotation.RequestMapping;
 import org.springframework.web.bind.annotation.RequestParam;
@@ -97,6 +100,15 @@ public class DashboardController {
         return dashboardService.getPromptOutcomeAnalytics(promptVersionId, from, to, channel);
     }
 
+    @GetMapping("/analytics/escalations")
+    public EscalationAnalyticsResponse getEscalationAnalytics(
+            @RequestParam(required = false) Instant from,
+            @RequestParam(required = false) Instant to,
+            @RequestParam(required = false) ChatChannel channel
+    ) {
+        return escalationService.getAnalytics(from, to, channel);
+    }
+
     @GetMapping("/escalations")
     public PageResponse<EscalationItem> getEscalations(
             @RequestParam(defaultValue = "0") @Min(0) int page,
@@ -122,6 +134,16 @@ public class DashboardController {
     ) {
         String operatorEmail = authentication != null ? authentication.getName() : null;
         return escalationService.updateStatus(id, request.status(), operatorEmail);
+    }
+
+    @PutMapping("/escalations/{id}/response")
+    public EscalationDetail saveEscalationResponse(
+            @PathVariable UUID id,
+            @Valid @RequestBody SaveEscalationResponseRequest request,
+            Authentication authentication
+    ) {
+        String operatorEmail = authentication != null ? authentication.getName() : null;
+        return escalationService.saveResponse(id, request.resolutionText(), request.status(), operatorEmail);
     }
 
     @GetMapping("/documents")

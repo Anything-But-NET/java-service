@@ -16,7 +16,7 @@ The team's agreed MVP destination for confirmed escalations is Core's PostgreSQL
    - Expired drafts are automatically purged on a schedule.
 
 2. **User confirmation (`POST /api/v1/chat/escalations`):**
-   - Idempotently promotes the active draft for `query_id` into `core.escalations`, inserts the initial `PENDING` entry into `core.escalation_status_history`, updates `core.generation_diagnostics.outcome` to `ESCALATED`, removes the draft, and invokes the configured `EscalationDestination`.
+   - Idempotently promotes the active draft for `query_id` into `core.escalations`, inserts the initial `PENDING` entry into `core.escalation_status_history`, updates `core.generation_diagnostics.outcome` to `ESCALATED`, removes the draft, and delivers the record context to the active `EscalationDestination` after commit.
    - Returns `410 Gone` if the confirmation window has expired, `404 Not Found` for an unknown `query_id`, and `400 Bad Request` for invalid or failed queries.
 
 3. **Context included in every escalation record:**
@@ -37,7 +37,7 @@ app:
     draft-ttl: ${ESCALATION_DRAFT_TTL:15m}
 ```
 
-- `app.escalation.destination` (`ESCALATION_DESTINATION`): selects the active `EscalationDestination` implementation by `destinationType()`. Defaults to `database` (`DatabaseQueueEscalationDestination`). Startup fails fast if an unknown destination name is configured.
+- `app.escalation.destination` (`ESCALATION_DESTINATION`): selects the active `EscalationDestination` Spring bean via `@ConditionalOnProperty`. Defaults to `database` (`DatabaseQueueEscalationDestination`). If an unsupported value is configured, Spring fails fast at startup because no `EscalationDestination` bean matches.
 - `app.escalation.draft-ttl` (`ESCALATION_DRAFT_TTL`): confirmation window before an unconfirmed draft expires (`410 Gone`). Defaults to `15m`.
 
-To route confirmed escalations to an external ticketing system (e.g. Jira or ServiceNow) once approved, implement `EscalationDestination` as a Spring `@Component` with a unique `destinationType()` and set `ESCALATION_DESTINATION` to that type.
+To route confirmed escalations to an external ticketing system (e.g. Jira or ServiceNow) once approved, add a Spring `@Component` implementing `EscalationDestination` annotated with `@ConditionalOnProperty(prefix = "app.escalation", name = "destination", havingValue = "<name>")` and set `ESCALATION_DESTINATION=<name>`.
