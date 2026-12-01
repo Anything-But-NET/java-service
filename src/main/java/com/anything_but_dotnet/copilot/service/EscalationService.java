@@ -22,8 +22,6 @@ import com.anything_but_dotnet.copilot.repository.EscalationDraftRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationStatusHistoryRepository;
 import com.anything_but_dotnet.copilot.repository.GenerationDiagnosticsRepository;
-import com.anything_but_dotnet.copilot.service.escalation.EscalationDestination;
-import com.anything_but_dotnet.copilot.service.escalation.EscalationRecordContext;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.core.type.TypeReference;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -68,7 +66,6 @@ public class EscalationService {
     private final ObjectMapper objectMapper;
     private final TransactionOperations transactionOperations;
     private final EscalationProperties escalationProperties;
-    private final EscalationDestination escalationDestination;
 
     public EscalationService(
             EscalationRepository escalationRepository,
@@ -80,8 +77,7 @@ public class EscalationService {
             Clock clock,
             ObjectMapper objectMapper,
             TransactionOperations transactionOperations,
-            EscalationProperties escalationProperties,
-            EscalationDestination escalationDestination
+            EscalationProperties escalationProperties
     ) {
         this.escalationRepository = escalationRepository;
         this.draftRepository = draftRepository;
@@ -93,7 +89,6 @@ public class EscalationService {
         this.objectMapper = objectMapper;
         this.transactionOperations = transactionOperations;
         this.escalationProperties = escalationProperties;
-        this.escalationDestination = escalationDestination;
     }
 
     @Transactional
@@ -143,8 +138,13 @@ public class EscalationService {
                     .orElseThrow(() -> ex);
         }
 
-        if (outcome.createdContext() != null) {
-            deliverToDestinationSafe(outcome.createdContext());
+        if (outcome.created()) {
+            logger.info(
+                    "Created escalation {} for query_id={} in core.escalations (citations={})",
+                    outcome.response().escalationId(),
+                    outcome.response().queryId(),
+                    outcome.citationCount()
+            );
         }
         return outcome.response();
     }
@@ -153,7 +153,7 @@ public class EscalationService {
         // 1. Idempotency check first (even if draft has already been deleted/expired)
         Optional<Escalation> existing = escalationRepository.findByQueryId(queryId);
         if (existing.isPresent()) {
-            return new CreationOutcome(EscalationResponse.from(existing.get()), null);
+            return new CreationOutcome(EscalationResponse.from(existing.get()), false, 0);
         }
 
         // 2. Verify question exists and did not fail
@@ -194,38 +194,14 @@ public class EscalationService {
         diagnosticsService.markEscalated(queryId);
         draftRepository.delete(draft);
 
-        EscalationRecordContext recordContext = new EscalationRecordContext(
-                escalation.getId(),
-                escalation.getQueryId(),
-                escalation.getRequesterEmail(),
-                escalation.getQuestionText(),
-                deserializeSourceReferences(escalation.getSourceReferences()),
-                diagnostics.getChannel(),
-                diagnostics.getReasonCode(),
-                diagnostics.getConfidenceScore(),
-                escalation.getCreatedAt()
-        );
-
-        return new CreationOutcome(EscalationResponse.from(escalation), recordContext);
-    }
-
-    private void deliverToDestinationSafe(EscalationRecordContext context) {
-        try {
-            escalationDestination.deliver(context);
-        } catch (Exception ex) {
-            logger.error(
-                    "Escalation {} persisted for query_id={}, but delivery to destination '{}' failed.",
-                    context.escalationId(),
-                    context.queryId(),
-                    escalationProperties.destination(),
-                    ex
-            );
-        }
+        int citationCount = deserializeSourceReferences(escalation.getSourceReferences()).size();
+        return new CreationOutcome(EscalationResponse.from(escalation), true, citationCount);
     }
 
     private record CreationOutcome(
             EscalationResponse response,
-            EscalationRecordContext createdContext
+            boolean created,
+            int citationCount
     ) {
     }
 

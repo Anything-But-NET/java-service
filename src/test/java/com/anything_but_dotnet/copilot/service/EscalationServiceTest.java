@@ -23,8 +23,6 @@ import com.anything_but_dotnet.copilot.repository.EscalationDraftRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationStatusHistoryRepository;
 import com.anything_but_dotnet.copilot.repository.GenerationDiagnosticsRepository;
-import com.anything_but_dotnet.copilot.service.escalation.EscalationDestination;
-import com.anything_but_dotnet.copilot.service.escalation.EscalationRecordContext;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.BeforeEach;
@@ -57,7 +55,6 @@ class EscalationServiceTest {
     private GenerationDiagnosticsRepository diagnosticsRepository;
     private GenerationDiagnosticsService diagnosticsService;
     private DashboardOperatorRepository operatorRepository;
-    private EscalationDestination escalationDestination;
     private EscalationService service;
 
     private final Instant fixedInstant = Instant.parse("2026-11-23T10:15:30Z");
@@ -70,7 +67,6 @@ class EscalationServiceTest {
         diagnosticsRepository = mock(GenerationDiagnosticsRepository.class);
         diagnosticsService = mock(GenerationDiagnosticsService.class);
         operatorRepository = mock(DashboardOperatorRepository.class);
-        escalationDestination = mock(EscalationDestination.class);
         Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
         ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
@@ -84,8 +80,7 @@ class EscalationServiceTest {
                 clock,
                 objectMapper,
                 TransactionOperations.withoutTransaction(),
-                EscalationProperties.defaults(),
-                escalationDestination
+                EscalationProperties.defaults()
         );
     }
 
@@ -582,7 +577,7 @@ class EscalationServiceTest {
     }
 
     @Test
-    void createOrGetDeliversFullQuestionContextOnce() {
+    void createOrGetPersistsFullQuestionContextAndExposesItInDetail() {
         GenerationDiagnostics diag = GenerationDiagnostics.safeNoAnswer(
                 UUID.randomUUID(), "req-ctx", ChatChannel.SLACK,
                 QuestionOutcomeReasonCode.LOW_CONFIDENCE, 0.34, 1100, null, fixedInstant.minusSeconds(15)
@@ -603,41 +598,40 @@ class EscalationServiceTest {
         when(diagnosticsService.findByQueryId("req-ctx")).thenReturn(Optional.of(diag));
         when(draftRepository.findByQueryIdAndExpiresAtAfter("req-ctx", fixedInstant)).thenReturn(Optional.of(draft));
 
-        EscalationResponse firstResponse = service.createOrGet("req-ctx");
+        EscalationResponse created = service.createOrGet("req-ctx");
 
-        ArgumentCaptor<EscalationRecordContext> contextCaptor = ArgumentCaptor.forClass(EscalationRecordContext.class);
-        verify(escalationDestination, times(1)).deliver(contextCaptor.capture());
+        ArgumentCaptor<Escalation> escalationCaptor = ArgumentCaptor.forClass(Escalation.class);
+        verify(escalationRepository).saveAndFlush(escalationCaptor.capture());
+        Escalation persisted = escalationCaptor.getValue();
 
-        EscalationRecordContext delivered = contextCaptor.getValue();
-        assertEquals(firstResponse.escalationId(), delivered.escalationId());
-        assertEquals("req-ctx", delivered.queryId());
-        assertEquals("employee@company.com", delivered.requesterEmail());
-        assertEquals("How do I request VPN access?", delivered.questionText());
-        assertEquals(1, delivered.sourceReferences().size());
-        assertEquals("doc-vpn", delivered.sourceReferences().getFirst().documentId());
-        assertEquals(ChatChannel.SLACK, delivered.channel());
-        assertEquals(QuestionOutcomeReasonCode.LOW_CONFIDENCE, delivered.reasonCode());
-        assertEquals(0.34, delivered.confidenceScore());
-        assertEquals(fixedInstant, delivered.createdAt());
+        assertEquals(created.escalationId(), persisted.getId());
+        assertEquals("req-ctx", persisted.getQueryId());
+        assertEquals("employee@company.com", persisted.getRequesterEmail());
+        assertEquals("How do I request VPN access?", persisted.getQuestionText());
+        assertEquals(refsJson, persisted.getSourceReferences());
 
-        Escalation persisted = Escalation.createPending(
-                firstResponse.escalationId(),
-                "req-ctx",
-                "employee@company.com",
-                "How do I request VPN access?",
-                refsJson,
-                fixedInstant
+        EscalationStatusHistory initialHistory = new EscalationStatusHistory(
+                UUID.randomUUID(), persisted.getId(), null, EscalationStatus.PENDING, null, fixedInstant
         );
-        when(escalationRepository.findByQueryId("req-ctx")).thenReturn(Optional.of(persisted));
+        when(escalationRepository.findById(persisted.getId())).thenReturn(Optional.of(persisted));
+        when(historyRepository.findByEscalationIdOrderByChangedAtAsc(persisted.getId())).thenReturn(List.of(initialHistory));
 
-        EscalationResponse replayResponse = service.createOrGet("req-ctx");
-        assertEquals(firstResponse.escalationId(), replayResponse.escalationId());
-        verify(escalationDestination, times(1)).deliver(any());
+        EscalationDetail detail = service.getEscalationById(persisted.getId());
+        assertEquals(created.escalationId(), detail.id());
+        assertEquals("req-ctx", detail.queryId());
+        assertEquals("employee@company.com", detail.requesterEmail());
+        assertEquals("How do I request VPN access?", detail.questionText());
+        assertEquals(1, detail.sourceReferences().size());
+        assertEquals("doc-vpn", detail.sourceReferences().getFirst().documentId());
+        assertEquals(ChatChannel.SLACK, detail.channel());
+        assertEquals(QuestionOutcomeReasonCode.LOW_CONFIDENCE, detail.reasonCode());
+        assertEquals(0.34, detail.confidenceScore());
+        assertEquals(fixedInstant, detail.createdAt());
     }
 
     @Test
     void saveDraftAndExpiredWindowRespectConfiguredDraftTtl() {
-        EscalationProperties properties = new EscalationProperties("database", Duration.ofMinutes(25));
+        EscalationProperties properties = new EscalationProperties(Duration.ofMinutes(25));
         Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
         ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
         EscalationService configuredService = new EscalationService(
@@ -650,8 +644,7 @@ class EscalationServiceTest {
                 clock,
                 objectMapper,
                 TransactionOperations.withoutTransaction(),
-                properties,
-                escalationDestination
+                properties
         );
 
         configuredService.saveDraft("req-ttl", "user@company.com", "Question?", List.of());
@@ -673,61 +666,5 @@ class EscalationServiceTest {
                 () -> configuredService.createOrGet("req-ttl")
         );
         assertTrue(ex.getMessage().contains("25m"));
-        verify(escalationDestination, never()).deliver(any());
-    }
-
-    @Test
-    void createOrGetDeliversAfterTransactionAndReturnsPersistedRecordIfDestinationThrows() {
-        doThrow(new RuntimeException("External destination timeout"))
-                .when(escalationDestination).deliver(any());
-
-        TransactionOperations trackingTx = mock(TransactionOperations.class);
-        when(trackingTx.execute(any())).thenAnswer(inv -> {
-            org.springframework.transaction.support.TransactionCallback<?> cb = inv.getArgument(0);
-            Object result = cb.doInTransaction(null);
-            verify(escalationDestination, never()).deliver(any());
-            return result;
-        });
-
-        Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
-        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
-        EscalationService configuredService = new EscalationService(
-                escalationRepository,
-                draftRepository,
-                historyRepository,
-                diagnosticsRepository,
-                diagnosticsService,
-                operatorRepository,
-                clock,
-                objectMapper,
-                trackingTx,
-                EscalationProperties.defaults(),
-                escalationDestination
-        );
-
-        GenerationDiagnostics diag = GenerationDiagnostics.safeNoAnswer(
-                UUID.randomUUID(), "req-dest-fail", ChatChannel.SLACK,
-                QuestionOutcomeReasonCode.LOW_CONFIDENCE, 0.28, 900, null, fixedInstant.minusSeconds(10)
-        );
-        EscalationDraft draft = new EscalationDraft(
-                "req-dest-fail",
-                "employee@company.com",
-                "Need VPN help",
-                "[]",
-                fixedInstant.minusSeconds(10),
-                fixedInstant.plusSeconds(890)
-        );
-
-        when(escalationRepository.findByQueryId("req-dest-fail")).thenReturn(Optional.empty());
-        when(diagnosticsService.findByQueryId("req-dest-fail")).thenReturn(Optional.of(diag));
-        when(draftRepository.findByQueryIdAndExpiresAtAfter("req-dest-fail", fixedInstant)).thenReturn(Optional.of(draft));
-
-        EscalationResponse response = configuredService.createOrGet("req-dest-fail");
-
-        assertNotNull(response.escalationId());
-        assertEquals("req-dest-fail", response.queryId());
-        assertEquals(EscalationStatus.PENDING, response.status());
-        verify(escalationRepository).saveAndFlush(any(Escalation.class));
-        verify(escalationDestination, times(1)).deliver(any(EscalationRecordContext.class));
     }
 }

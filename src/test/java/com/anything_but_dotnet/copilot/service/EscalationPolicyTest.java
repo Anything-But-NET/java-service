@@ -25,7 +25,6 @@ import com.anything_but_dotnet.copilot.repository.EscalationDraftRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationRepository;
 import com.anything_but_dotnet.copilot.repository.EscalationStatusHistoryRepository;
 import com.anything_but_dotnet.copilot.repository.GenerationDiagnosticsRepository;
-import com.anything_but_dotnet.copilot.service.escalation.DatabaseQueueEscalationDestination;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.BeforeEach;
@@ -165,8 +164,7 @@ class EscalationPolicyTest {
                 clock,
                 objectMapper,
                 TransactionOperations.withoutTransaction(),
-                EscalationProperties.defaults(),
-                new DatabaseQueueEscalationDestination()
+                EscalationProperties.defaults()
         );
         orchestrator = new RagGenerationOrchestrator(
                 ragHttpClient,
