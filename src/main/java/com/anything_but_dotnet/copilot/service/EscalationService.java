@@ -1,5 +1,6 @@
 package com.anything_but_dotnet.copilot.service;
 
+import com.anything_but_dotnet.copilot.config.EscalationProperties;
 import com.anything_but_dotnet.copilot.dto.Citation;
 import com.anything_but_dotnet.copilot.dto.EscalationResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
@@ -52,7 +53,7 @@ import java.util.stream.Collectors;
 public class EscalationService {
 
     private static final Logger logger = LoggerFactory.getLogger(EscalationService.class);
-    public static final Duration DRAFT_TTL = Duration.ofMinutes(15);
+    public static final Duration DRAFT_TTL = EscalationProperties.DEFAULT_DRAFT_TTL;
     private static final TypeReference<List<Citation>> CITATION_LIST_TYPE = new TypeReference<>() {};
 
     private final EscalationRepository escalationRepository;
@@ -64,6 +65,7 @@ public class EscalationService {
     private final Clock clock;
     private final ObjectMapper objectMapper;
     private final TransactionOperations transactionOperations;
+    private final EscalationProperties escalationProperties;
 
     public EscalationService(
             EscalationRepository escalationRepository,
@@ -74,7 +76,8 @@ public class EscalationService {
             DashboardOperatorRepository operatorRepository,
             Clock clock,
             ObjectMapper objectMapper,
-            TransactionOperations transactionOperations
+            TransactionOperations transactionOperations,
+            EscalationProperties escalationProperties
     ) {
         this.escalationRepository = escalationRepository;
         this.draftRepository = draftRepository;
@@ -85,6 +88,7 @@ public class EscalationService {
         this.clock = clock;
         this.objectMapper = objectMapper;
         this.transactionOperations = transactionOperations;
+        this.escalationProperties = escalationProperties;
     }
 
     @Transactional
@@ -105,7 +109,7 @@ public class EscalationService {
                 questionText,
                 sourceRefsJson,
                 now,
-                now.plus(DRAFT_TTL)
+                now.plus(escalationProperties.draftTtl())
         );
         draftRepository.save(draft);
     }
@@ -124,21 +128,32 @@ public class EscalationService {
             throw new IllegalArgumentException("query_id must not be blank.");
         }
 
+        CreationOutcome outcome;
         try {
-            return transactionOperations.execute(status -> createOrGetInTransaction(queryId));
+            outcome = transactionOperations.execute(status -> createOrGetInTransaction(queryId));
         } catch (DataIntegrityViolationException ex) {
             logger.debug("Concurrent escalation insert detected for queryId {}, reading existing record.", queryId);
             return escalationRepository.findByQueryId(queryId)
                     .map(EscalationResponse::from)
                     .orElseThrow(() -> ex);
         }
+
+        if (outcome.created()) {
+            logger.info(
+                    "Created escalation {} for query_id={} in core.escalations (citations={})",
+                    outcome.response().escalationId(),
+                    outcome.response().queryId(),
+                    outcome.citationCount()
+            );
+        }
+        return outcome.response();
     }
 
-    private EscalationResponse createOrGetInTransaction(String queryId) {
+    private CreationOutcome createOrGetInTransaction(String queryId) {
         // 1. Idempotency check first (even if draft has already been deleted/expired)
         Optional<Escalation> existing = escalationRepository.findByQueryId(queryId);
         if (existing.isPresent()) {
-            return EscalationResponse.from(existing.get());
+            return new CreationOutcome(EscalationResponse.from(existing.get()), false, 0);
         }
 
         // 2. Verify question exists and did not fail
@@ -149,14 +164,14 @@ public class EscalationService {
             throw new IllegalArgumentException("Cannot escalate a failed question request.");
         }
 
-        // 3. Fetch active 15m TTL draft
         Instant now = Instant.now(clock);
         EscalationDraft draft = draftRepository.findByQueryIdAndExpiresAtAfter(queryId, now)
                 .orElseThrow(() -> new EscalationDraftExpiredException(
-                        "Escalation confirmation window (15m) has expired. Please ask your question again."
+                        "Escalation confirmation window ("
+                                + formatDraftTtl(escalationProperties.draftTtl())
+                                + ") has expired. Please ask your question again."
                 ));
 
-        // 4. Promote draft -> core.escalations, record history, mark escalated, and delete draft atomically
         Escalation escalation = Escalation.createPending(
                 UUID.randomUUID(),
                 queryId,
@@ -179,7 +194,23 @@ public class EscalationService {
         diagnosticsService.markEscalated(queryId);
         draftRepository.delete(draft);
 
-        return EscalationResponse.from(escalation);
+        int citationCount = deserializeSourceReferences(escalation.getSourceReferences()).size();
+        return new CreationOutcome(EscalationResponse.from(escalation), true, citationCount);
+    }
+
+    private record CreationOutcome(
+            EscalationResponse response,
+            boolean created,
+            int citationCount
+    ) {
+    }
+
+    private String formatDraftTtl(Duration ttl) {
+        long totalSeconds = ttl.getSeconds();
+        if (totalSeconds >= 60 && totalSeconds % 60 == 0) {
+            return (totalSeconds / 60) + "m";
+        }
+        return totalSeconds + "s";
     }
 
     @Transactional(readOnly = true)

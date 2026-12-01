@@ -1,5 +1,6 @@
 package com.anything_but_dotnet.copilot.service;
 
+import com.anything_but_dotnet.copilot.config.EscalationProperties;
 import com.anything_but_dotnet.copilot.dto.Citation;
 import com.anything_but_dotnet.copilot.dto.EscalationResponse;
 import com.anything_but_dotnet.copilot.dto.RagCitation;
@@ -63,7 +64,7 @@ class EscalationPolicyTest {
 
     private static final UUID PROMPT_VERSION_ID = UUID.fromString("550e8400-e29b-41d4-a716-446655440000");
     private static final String PRE_CONFIRMATION_ESCALATED_REPLY =
-            "I couldn't find a confident answer in the knowledge base. I have created a support ticket for an expert to assist you.";
+            "I couldn't find a confident answer in the knowledge base. Please confirm if you would like to send your question to an expert for review.";
 
     private MutableClock clock;
     private RagHttpClient ragHttpClient;
@@ -162,7 +163,8 @@ class EscalationPolicyTest {
                 operatorRepo,
                 clock,
                 objectMapper,
-                TransactionOperations.withoutTransaction()
+                TransactionOperations.withoutTransaction(),
+                EscalationProperties.defaults()
         );
         orchestrator = new RagGenerationOrchestrator(
                 ragHttpClient,

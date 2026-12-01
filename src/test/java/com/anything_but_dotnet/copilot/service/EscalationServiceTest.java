@@ -1,5 +1,6 @@
 package com.anything_but_dotnet.copilot.service;
 
+import com.anything_but_dotnet.copilot.config.EscalationProperties;
 import com.anything_but_dotnet.copilot.dto.Citation;
 import com.anything_but_dotnet.copilot.dto.EscalationResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
@@ -34,6 +35,7 @@ import org.springframework.data.jpa.domain.Specification;
 import org.springframework.transaction.support.TransactionOperations;
 
 import java.time.Clock;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.LocalDate;
@@ -77,7 +79,8 @@ class EscalationServiceTest {
                 operatorRepository,
                 clock,
                 objectMapper,
-                TransactionOperations.withoutTransaction()
+                TransactionOperations.withoutTransaction(),
+                EscalationProperties.defaults()
         );
     }
 
@@ -441,7 +444,6 @@ class EscalationServiceTest {
         when(diagnosticsService.findByQueryId("req-answer")).thenReturn(Optional.empty());
         when(historyRepository.findByEscalationIdOrderByChangedAtAsc(escalationId)).thenReturn(List.of());
 
-        // 1. Save draft without changing status -> resolutionId is still null
         EscalationDetail draft = service.saveResponse(
                 escalationId,
                 "  Draft answer: open IT portal.  ",
@@ -456,7 +458,6 @@ class EscalationServiceTest {
         assertNull(draft.resolutionId());
         verify(historyRepository, never()).save(any());
 
-        // 2. Save final answer and transition to RESOLVED -> resolutionId is generated once
         EscalationDetail resolved = service.saveResponse(
                 escalationId,
                 "Open the IT portal and submit the VPN access form.",
@@ -475,7 +476,6 @@ class EscalationServiceTest {
         assertEquals(EscalationStatus.RESOLVED, histCaptor.getValue().getToStatus());
         assertEquals(operatorId, histCaptor.getValue().getChangedByOperatorId());
 
-        // 3. Edit answer while RESOLVED -> same resolutionId, no duplicate status history
         EscalationDetail updatedResolved = service.saveResponse(
                 escalationId,
                 "Updated: submit the VPN access form and wait for IT approval.",
@@ -574,5 +574,97 @@ class EscalationServiceTest {
         assertNull(empty.resolutionRate());
         assertTrue(empty.statusCounts().isEmpty());
         assertTrue(empty.dailyTrend().isEmpty());
+    }
+
+    @Test
+    void createOrGetPersistsFullQuestionContextAndExposesItInDetail() {
+        GenerationDiagnostics diag = GenerationDiagnostics.safeNoAnswer(
+                UUID.randomUUID(), "req-ctx", ChatChannel.SLACK,
+                QuestionOutcomeReasonCode.LOW_CONFIDENCE, 0.34, 1100, null, fixedInstant.minusSeconds(15)
+        );
+        String refsJson = """
+                [{"title":"VPN Guide","url":"https://company.sharepoint.com/docs/vpn","document_id":"doc-vpn","chunk_id":"123e4567-e89b-12d3-a456-426614174000","score":0.39}]
+                """.trim();
+        EscalationDraft draft = new EscalationDraft(
+                "req-ctx",
+                "employee@company.com",
+                "How do I request VPN access?",
+                refsJson,
+                fixedInstant.minusSeconds(15),
+                fixedInstant.plusSeconds(885)
+        );
+
+        when(escalationRepository.findByQueryId("req-ctx")).thenReturn(Optional.empty());
+        when(diagnosticsService.findByQueryId("req-ctx")).thenReturn(Optional.of(diag));
+        when(draftRepository.findByQueryIdAndExpiresAtAfter("req-ctx", fixedInstant)).thenReturn(Optional.of(draft));
+
+        EscalationResponse created = service.createOrGet("req-ctx");
+
+        ArgumentCaptor<Escalation> escalationCaptor = ArgumentCaptor.forClass(Escalation.class);
+        verify(escalationRepository).saveAndFlush(escalationCaptor.capture());
+        Escalation persisted = escalationCaptor.getValue();
+
+        assertEquals(created.escalationId(), persisted.getId());
+        assertEquals("req-ctx", persisted.getQueryId());
+        assertEquals("employee@company.com", persisted.getRequesterEmail());
+        assertEquals("How do I request VPN access?", persisted.getQuestionText());
+        assertEquals(refsJson, persisted.getSourceReferences());
+
+        EscalationStatusHistory initialHistory = new EscalationStatusHistory(
+                UUID.randomUUID(), persisted.getId(), null, EscalationStatus.PENDING, null, fixedInstant
+        );
+        when(escalationRepository.findById(persisted.getId())).thenReturn(Optional.of(persisted));
+        when(historyRepository.findByEscalationIdOrderByChangedAtAsc(persisted.getId())).thenReturn(List.of(initialHistory));
+
+        EscalationDetail detail = service.getEscalationById(persisted.getId());
+        assertEquals(created.escalationId(), detail.id());
+        assertEquals("req-ctx", detail.queryId());
+        assertEquals("employee@company.com", detail.requesterEmail());
+        assertEquals("How do I request VPN access?", detail.questionText());
+        assertEquals(1, detail.sourceReferences().size());
+        assertEquals("doc-vpn", detail.sourceReferences().getFirst().documentId());
+        assertEquals(ChatChannel.SLACK, detail.channel());
+        assertEquals(QuestionOutcomeReasonCode.LOW_CONFIDENCE, detail.reasonCode());
+        assertEquals(0.34, detail.confidenceScore());
+        assertEquals(fixedInstant, detail.createdAt());
+    }
+
+    @Test
+    void saveDraftAndExpiredWindowRespectConfiguredDraftTtl() {
+        EscalationProperties properties = new EscalationProperties(Duration.ofMinutes(25));
+        Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
+        ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
+        EscalationService configuredService = new EscalationService(
+                escalationRepository,
+                draftRepository,
+                historyRepository,
+                diagnosticsRepository,
+                diagnosticsService,
+                operatorRepository,
+                clock,
+                objectMapper,
+                TransactionOperations.withoutTransaction(),
+                properties
+        );
+
+        configuredService.saveDraft("req-ttl", "user@company.com", "Question?", List.of());
+
+        ArgumentCaptor<EscalationDraft> draftCaptor = ArgumentCaptor.forClass(EscalationDraft.class);
+        verify(draftRepository).save(draftCaptor.capture());
+        assertEquals(fixedInstant.plus(Duration.ofMinutes(25)), draftCaptor.getValue().getExpiresAt());
+
+        GenerationDiagnostics diag = GenerationDiagnostics.safeNoAnswer(
+                UUID.randomUUID(), "req-ttl", ChatChannel.SLACK,
+                QuestionOutcomeReasonCode.EMPTY_RETRIEVAL, 0.0, 500, null, fixedInstant.minusSeconds(2000)
+        );
+        when(escalationRepository.findByQueryId("req-ttl")).thenReturn(Optional.empty());
+        when(diagnosticsService.findByQueryId("req-ttl")).thenReturn(Optional.of(diag));
+        when(draftRepository.findByQueryIdAndExpiresAtAfter("req-ttl", fixedInstant)).thenReturn(Optional.empty());
+
+        EscalationDraftExpiredException ex = assertThrows(
+                EscalationDraftExpiredException.class,
+                () -> configuredService.createOrGet("req-ttl")
+        );
+        assertTrue(ex.getMessage().contains("25m"));
     }
 }
