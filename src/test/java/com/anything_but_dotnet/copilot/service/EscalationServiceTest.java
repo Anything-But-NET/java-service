@@ -3,6 +3,8 @@ package com.anything_but_dotnet.copilot.service;
 import com.anything_but_dotnet.copilot.config.EscalationProperties;
 import com.anything_but_dotnet.copilot.dto.Citation;
 import com.anything_but_dotnet.copilot.dto.EscalationResponse;
+import com.anything_but_dotnet.copilot.dto.EscalationStatusChangedEvent;
+import com.anything_but_dotnet.copilot.dto.UserEscalationItem;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationDetail;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationItem;
@@ -28,6 +30,7 @@ import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.mockito.ArgumentCaptor;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageImpl;
 import org.springframework.data.domain.Pageable;
@@ -40,6 +43,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.LocalDate;
 import java.util.List;
+import java.util.Map;
 import java.util.Optional;
 import java.util.UUID;
 
@@ -55,6 +59,7 @@ class EscalationServiceTest {
     private GenerationDiagnosticsRepository diagnosticsRepository;
     private GenerationDiagnosticsService diagnosticsService;
     private DashboardOperatorRepository operatorRepository;
+    private ApplicationEventPublisher eventPublisher;
     private EscalationService service;
 
     private final Instant fixedInstant = Instant.parse("2026-11-23T10:15:30Z");
@@ -67,6 +72,7 @@ class EscalationServiceTest {
         diagnosticsRepository = mock(GenerationDiagnosticsRepository.class);
         diagnosticsService = mock(GenerationDiagnosticsService.class);
         operatorRepository = mock(DashboardOperatorRepository.class);
+        eventPublisher = mock(ApplicationEventPublisher.class);
         Clock clock = Clock.fixed(fixedInstant, ZoneId.of("UTC"));
         ObjectMapper objectMapper = new ObjectMapper().registerModule(new JavaTimeModule());
 
@@ -80,7 +86,8 @@ class EscalationServiceTest {
                 clock,
                 objectMapper,
                 TransactionOperations.withoutTransaction(),
-                EscalationProperties.defaults()
+                EscalationProperties.defaults(),
+                eventPublisher
         );
     }
 
@@ -666,5 +673,154 @@ class EscalationServiceTest {
                 () -> configuredService.createOrGet("req-ttl")
         );
         assertTrue(ex.getMessage().contains("25m"));
+    }
+
+    @Test
+    void createOrGetPersistsMetadataJsonAndLeavesNullWhenOmitted() {
+        GenerationDiagnostics diag = GenerationDiagnostics.safeNoAnswer(
+                UUID.randomUUID(), "req-meta", ChatChannel.SLACK,
+                QuestionOutcomeReasonCode.LOW_CONFIDENCE, 0.31, 1200, null, fixedInstant.minusSeconds(10)
+        );
+        EscalationDraft draft = new EscalationDraft(
+                "req-meta",
+                "oleh.pona@company.com",
+                "Question?",
+                "[]",
+                fixedInstant.minusSeconds(10),
+                fixedInstant.plusSeconds(890)
+        );
+
+        when(escalationRepository.findByQueryId("req-meta")).thenReturn(Optional.empty());
+        when(diagnosticsService.findByQueryId("req-meta")).thenReturn(Optional.of(diag));
+        when(draftRepository.findByQueryIdAndExpiresAtAfter("req-meta", fixedInstant)).thenReturn(Optional.of(draft));
+
+        service.createOrGet("req-meta", Map.of(
+                "channel_id", "C012AB3CD",
+                "message_ts", "1733076000.000100",
+                "slack_user_id", "U012AB3CD"
+        ));
+
+        ArgumentCaptor<Escalation> captor = ArgumentCaptor.forClass(Escalation.class);
+        verify(escalationRepository).saveAndFlush(captor.capture());
+        String savedMetadata = captor.getValue().getMetadata();
+        assertNotNull(savedMetadata);
+        assertTrue(savedMetadata.contains("\"channel_id\":\"C012AB3CD\""));
+        assertTrue(savedMetadata.contains("\"message_ts\":\"1733076000.000100\""));
+        assertTrue(savedMetadata.contains("\"slack_user_id\":\"U012AB3CD\""));
+
+        reset(escalationRepository, diagnosticsService, draftRepository);
+        when(escalationRepository.findByQueryId("req-no-meta")).thenReturn(Optional.empty());
+        when(diagnosticsService.findByQueryId("req-no-meta")).thenReturn(Optional.of(diag));
+        when(draftRepository.findByQueryIdAndExpiresAtAfter("req-no-meta", fixedInstant)).thenReturn(Optional.of(draft));
+
+        service.createOrGet("req-no-meta", null);
+        ArgumentCaptor<Escalation> noMetaCaptor = ArgumentCaptor.forClass(Escalation.class);
+        verify(escalationRepository).saveAndFlush(noMetaCaptor.capture());
+        assertNull(noMetaCaptor.getValue().getMetadata());
+    }
+
+    @Test
+    void getUserEscalationsMapsResultsTrimsEmailAndValidatesInputs() {
+        UUID id1 = UUID.randomUUID();
+        Escalation esc1 = Escalation.createPending(
+                id1,
+                "req-user-1",
+                "oleh.pona@company.com",
+                "How to get internet compensation?",
+                "[]",
+                fixedInstant
+        );
+        esc1.recordResponse("See SharePoint.", UUID.randomUUID(), EscalationStatus.RESOLVED, fixedInstant.plusSeconds(60));
+
+        when(escalationRepository.findByRequesterEmailOrderByCreatedAtDesc(
+                eq("oleh.pona@company.com"),
+                argThat(p -> p.getPageNumber() == 0 && p.getPageSize() == 10)
+        )).thenReturn(List.of(esc1));
+
+        List<UserEscalationItem> items = service.getUserEscalations("  oleh.pona@company.com  ", 10);
+        assertEquals(1, items.size());
+        assertEquals(id1, items.getFirst().id());
+        assertEquals("req-user-1", items.getFirst().queryId());
+        assertEquals("How to get internet compensation?", items.getFirst().questionText());
+        assertEquals(EscalationStatus.RESOLVED, items.getFirst().status());
+        assertEquals("See SharePoint.", items.getFirst().resolutionText());
+        assertEquals(fixedInstant, items.getFirst().createdAt());
+        assertEquals(fixedInstant.plusSeconds(60), items.getFirst().updatedAt());
+        assertEquals(fixedInstant.plusSeconds(60), items.getFirst().resolvedAt());
+
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("  ", 20));
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations(null, 20));
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("oleh.pona@company.com", 0));
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("oleh.pona@company.com", 101));
+    }
+
+    @Test
+    void updateStatusPublishesStatusChangedEventOnlyWhenStatusTransitions() {
+        UUID escalationId = UUID.randomUUID();
+        Escalation escalation = Escalation.createPending(
+                escalationId,
+                "req-evt-status",
+                "oleh.pona@company.com",
+                "Question?",
+                "[]",
+                "{\"channel_id\":\"C012AB3CD\",\"message_ts\":\"1733076000.000100\"}",
+                fixedInstant.minusSeconds(60)
+        );
+        when(escalationRepository.findById(escalationId)).thenReturn(Optional.of(escalation));
+
+        service.updateStatus(escalationId, EscalationStatus.PENDING, "op@company.com");
+        verify(eventPublisher, never()).publishEvent(any());
+
+        service.updateStatus(escalationId, EscalationStatus.IN_PROGRESS, "op@company.com");
+        ArgumentCaptor<EscalationStatusChangedEvent> eventCaptor =
+                ArgumentCaptor.forClass(EscalationStatusChangedEvent.class);
+        verify(eventPublisher).publishEvent(eventCaptor.capture());
+
+        EscalationStatusChangedEvent event = eventCaptor.getValue();
+        assertEquals(escalationId, event.escalationId());
+        assertEquals("req-evt-status", event.queryId());
+        assertEquals(EscalationStatus.PENDING, event.previousStatus());
+        assertEquals(EscalationStatus.IN_PROGRESS, event.status());
+        assertNull(event.resolutionText());
+        assertEquals("oleh.pona@company.com", event.requesterEmail());
+        assertEquals(Map.of("channel_id", "C012AB3CD", "message_ts", "1733076000.000100"), event.metadata());
+        assertEquals(fixedInstant, event.occurredAt());
+    }
+
+    @Test
+    void saveResponsePublishesEventOnStatusTransitionAndInPlaceEdit() {
+        UUID escalationId = UUID.randomUUID();
+        UUID operatorId = UUID.randomUUID();
+        Escalation escalation = Escalation.createPending(
+                escalationId,
+                "req-evt-resp",
+                "oleh.pona@company.com",
+                "Question?",
+                "[]",
+                "{\"channel_id\":\"C012AB3CD\",\"slack_user_id\":\"U012AB3CD\"}",
+                fixedInstant.minusSeconds(60)
+        );
+        DashboardOperator operator = mock(DashboardOperator.class);
+        when(operator.getId()).thenReturn(operatorId);
+        when(operatorRepository.findByEmail("expert@company.com")).thenReturn(Optional.of(operator));
+        when(escalationRepository.findById(escalationId)).thenReturn(Optional.of(escalation));
+        when(historyRepository.findByEscalationIdOrderByChangedAtAsc(escalationId)).thenReturn(List.of());
+
+        service.saveResponse(escalationId, "Initial answer", EscalationStatus.RESOLVED, "expert@company.com");
+        service.saveResponse(escalationId, "Updated answer", EscalationStatus.RESOLVED, "expert@company.com");
+
+        ArgumentCaptor<EscalationStatusChangedEvent> eventCaptor =
+                ArgumentCaptor.forClass(EscalationStatusChangedEvent.class);
+        verify(eventPublisher, times(2)).publishEvent(eventCaptor.capture());
+
+        List<EscalationStatusChangedEvent> events = eventCaptor.getAllValues();
+        assertEquals(EscalationStatus.PENDING, events.get(0).previousStatus());
+        assertEquals(EscalationStatus.RESOLVED, events.get(0).status());
+        assertEquals("Initial answer", events.get(0).resolutionText());
+
+        assertEquals(EscalationStatus.RESOLVED, events.get(1).previousStatus());
+        assertEquals(EscalationStatus.RESOLVED, events.get(1).status());
+        assertEquals("Updated answer", events.get(1).resolutionText());
+        assertEquals(Map.of("channel_id", "C012AB3CD", "slack_user_id", "U012AB3CD"), events.get(1).metadata());
     }
 }

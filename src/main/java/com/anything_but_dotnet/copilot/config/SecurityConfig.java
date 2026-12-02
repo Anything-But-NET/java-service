@@ -49,6 +49,7 @@ public class SecurityConfig {
                 )
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.POST, "/api/v1/chat/question", "/api/v1/chat/escalations").permitAll()
+                        .requestMatchers(HttpMethod.GET, "/api/v1/chat/escalations").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/dash/auth/login", "/api/v1/dash/auth/refresh").permitAll()
                         .requestMatchers(HttpMethod.POST, "/api/v1/internal/auth/introspect").permitAll()
                         .requestMatchers("/actuator/health", "/actuator/health/**", "/v3/api-docs/**", "/swagger-ui/**", "/swagger-ui.html").permitAll()

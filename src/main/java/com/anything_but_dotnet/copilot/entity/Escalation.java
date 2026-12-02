@@ -34,6 +34,10 @@ public class Escalation {
     @ColumnTransformer(write = "?::jsonb")
     private String sourceReferences;
 
+    @Column(name = "metadata", columnDefinition = "jsonb")
+    @ColumnTransformer(write = "?::jsonb")
+    private String metadata;
+
     @Enumerated(EnumType.STRING)
     @JdbcType(PostgreSQLEnumJdbcType.class)
     @Column(nullable = false)
@@ -68,6 +72,7 @@ public class Escalation {
             String requesterEmail,
             String questionText,
             String sourceReferences,
+            String metadata,
             EscalationStatus status,
             Instant createdAt
     ) {
@@ -76,6 +81,7 @@ public class Escalation {
         this.requesterEmail = requesterEmail;
         this.questionText = questionText;
         this.sourceReferences = (sourceReferences == null || sourceReferences.isBlank()) ? "[]" : sourceReferences;
+        this.metadata = (metadata == null || metadata.isBlank()) ? null : metadata;
         this.status = status;
         this.createdAt = createdAt;
         this.updatedAt = createdAt;
@@ -89,12 +95,33 @@ public class Escalation {
             String sourceReferences,
             Instant createdAt
     ) {
+        return createPending(
+                id,
+                queryId,
+                requesterEmail,
+                questionText,
+                sourceReferences,
+                null,
+                createdAt
+        );
+    }
+
+    public static Escalation createPending(
+            UUID id,
+            String queryId,
+            String requesterEmail,
+            String questionText,
+            String sourceReferences,
+            String metadata,
+            Instant createdAt
+    ) {
         return new Escalation(
                 id,
                 queryId,
                 requesterEmail,
                 questionText,
                 sourceReferences,
+                metadata,
                 EscalationStatus.PENDING,
                 createdAt
         );
@@ -151,6 +178,7 @@ public class Escalation {
     public String getRequesterEmail() { return requesterEmail; }
     public String getQuestionText() { return questionText; }
     public String getSourceReferences() { return sourceReferences; }
+    public String getMetadata() { return metadata; }
     public EscalationStatus getStatus() { return status; }
     public UUID getResolutionId() { return resolutionId; }
     public String getResolutionText() { return resolutionText; }

@@ -3,6 +3,8 @@ package com.anything_but_dotnet.copilot.service;
 import com.anything_but_dotnet.copilot.config.EscalationProperties;
 import com.anything_but_dotnet.copilot.dto.Citation;
 import com.anything_but_dotnet.copilot.dto.EscalationResponse;
+import com.anything_but_dotnet.copilot.dto.EscalationStatusChangedEvent;
+import com.anything_but_dotnet.copilot.dto.UserEscalationItem;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationDetail;
 import com.anything_but_dotnet.copilot.dto.dashboard.DashboardEscalationDto.EscalationItem;
@@ -28,6 +30,8 @@ import com.fasterxml.jackson.databind.ObjectMapper;
 import jakarta.persistence.criteria.Predicate;
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.context.ApplicationEventPublisher;
 import org.springframework.dao.DataIntegrityViolationException;
 import org.springframework.data.domain.PageRequest;
 import org.springframework.data.domain.Pageable;
@@ -55,6 +59,7 @@ public class EscalationService {
     private static final Logger logger = LoggerFactory.getLogger(EscalationService.class);
     public static final Duration DRAFT_TTL = EscalationProperties.DEFAULT_DRAFT_TTL;
     private static final TypeReference<List<Citation>> CITATION_LIST_TYPE = new TypeReference<>() {};
+    private static final TypeReference<Map<String, Object>> METADATA_MAP_TYPE = new TypeReference<>() {};
 
     private final EscalationRepository escalationRepository;
     private final EscalationDraftRepository draftRepository;
@@ -66,6 +71,7 @@ public class EscalationService {
     private final ObjectMapper objectMapper;
     private final TransactionOperations transactionOperations;
     private final EscalationProperties escalationProperties;
+    private final ApplicationEventPublisher eventPublisher;
 
     public EscalationService(
             EscalationRepository escalationRepository,
@@ -79,6 +85,35 @@ public class EscalationService {
             TransactionOperations transactionOperations,
             EscalationProperties escalationProperties
     ) {
+        this(
+                escalationRepository,
+                draftRepository,
+                historyRepository,
+                diagnosticsRepository,
+                diagnosticsService,
+                operatorRepository,
+                clock,
+                objectMapper,
+                transactionOperations,
+                escalationProperties,
+                event -> {}
+        );
+    }
+
+    @Autowired
+    public EscalationService(
+            EscalationRepository escalationRepository,
+            EscalationDraftRepository draftRepository,
+            EscalationStatusHistoryRepository historyRepository,
+            GenerationDiagnosticsRepository diagnosticsRepository,
+            GenerationDiagnosticsService diagnosticsService,
+            DashboardOperatorRepository operatorRepository,
+            Clock clock,
+            ObjectMapper objectMapper,
+            TransactionOperations transactionOperations,
+            EscalationProperties escalationProperties,
+            ApplicationEventPublisher eventPublisher
+    ) {
         this.escalationRepository = escalationRepository;
         this.draftRepository = draftRepository;
         this.historyRepository = historyRepository;
@@ -89,6 +124,7 @@ public class EscalationService {
         this.objectMapper = objectMapper;
         this.transactionOperations = transactionOperations;
         this.escalationProperties = escalationProperties;
+        this.eventPublisher = eventPublisher;
     }
 
     @Transactional
@@ -124,13 +160,17 @@ public class EscalationService {
     }
 
     public EscalationResponse createOrGet(String queryId) {
+        return createOrGet(queryId, null);
+    }
+
+    public EscalationResponse createOrGet(String queryId, Map<String, Object> metadata) {
         if (queryId == null || queryId.isBlank()) {
             throw new IllegalArgumentException("query_id must not be blank.");
         }
 
         CreationOutcome outcome;
         try {
-            outcome = transactionOperations.execute(status -> createOrGetInTransaction(queryId));
+            outcome = transactionOperations.execute(status -> createOrGetInTransaction(queryId, metadata));
         } catch (DataIntegrityViolationException ex) {
             logger.debug("Concurrent escalation insert detected for queryId {}, reading existing record.", queryId);
             return escalationRepository.findByQueryId(queryId)
@@ -149,7 +189,7 @@ public class EscalationService {
         return outcome.response();
     }
 
-    private CreationOutcome createOrGetInTransaction(String queryId) {
+    private CreationOutcome createOrGetInTransaction(String queryId, Map<String, Object> metadata) {
         // 1. Idempotency check first (even if draft has already been deleted/expired)
         Optional<Escalation> existing = escalationRepository.findByQueryId(queryId);
         if (existing.isPresent()) {
@@ -172,12 +212,14 @@ public class EscalationService {
                                 + ") has expired. Please ask your question again."
                 ));
 
+        String metadataJson = serializeMetadata(metadata);
         Escalation escalation = Escalation.createPending(
                 UUID.randomUUID(),
                 queryId,
                 draft.getRequesterEmail(),
                 draft.getQuestionText(),
                 draft.getSourceReferences(),
+                metadataJson,
                 now
         );
         escalationRepository.saveAndFlush(escalation);
@@ -268,6 +310,23 @@ public class EscalationService {
         return EscalationDetail.from(escalation, diag, sourceReferences, history);
     }
 
+    @Transactional(readOnly = true)
+    public List<UserEscalationItem> getUserEscalations(String requesterEmail, int limit) {
+        if (requesterEmail == null || requesterEmail.isBlank()) {
+            throw new IllegalArgumentException("Query parameter 'requester_email' must not be blank.");
+        }
+        if (limit < 1 || limit > 100) {
+            throw new IllegalArgumentException("Query parameter 'limit' must be between 1 and 100.");
+        }
+        return escalationRepository.findByRequesterEmailOrderByCreatedAtDesc(
+                        requesterEmail.trim(),
+                        PageRequest.of(0, limit)
+                )
+                .stream()
+                .map(UserEscalationItem::from)
+                .toList();
+    }
+
     @Transactional
     public EscalationItem updateStatus(UUID id, EscalationStatus targetStatus, String operatorEmail) {
         Escalation escalation = escalationRepository.findById(id)
@@ -293,6 +352,8 @@ public class EscalationService {
                 operatorId,
                 now
         ));
+
+        publishStatusChangedEvent(escalation, previousStatus, now);
 
         GenerationDiagnostics diag = diagnosticsService.findByQueryId(escalation.getQueryId()).orElse(null);
         return EscalationItem.from(escalation, diag);
@@ -328,6 +389,8 @@ public class EscalationService {
                     now
             ));
         }
+
+        publishStatusChangedEvent(escalation, previousStatus, now);
 
         GenerationDiagnostics diag = diagnosticsService.findByQueryId(escalation.getQueryId()).orElse(null);
         List<EscalationStatusHistory> history = historyRepository.findByEscalationIdOrderByChangedAtAsc(id);
@@ -365,6 +428,45 @@ public class EscalationService {
             return objectMapper.writeValueAsString(safeList);
         } catch (JsonProcessingException e) {
             throw new IllegalStateException("Failed to serialize escalation source references.", e);
+        }
+    }
+
+    private void publishStatusChangedEvent(
+            Escalation escalation,
+            EscalationStatus previousStatus,
+            Instant occurredAt
+    ) {
+        eventPublisher.publishEvent(new EscalationStatusChangedEvent(
+                escalation.getId(),
+                escalation.getQueryId(),
+                previousStatus,
+                escalation.getStatus(),
+                escalation.getResolutionText(),
+                escalation.getRequesterEmail(),
+                deserializeMetadata(escalation.getMetadata()),
+                occurredAt
+        ));
+    }
+
+    private String serializeMetadata(Map<String, Object> metadata) {
+        if (metadata == null) {
+            return null;
+        }
+        try {
+            return objectMapper.writeValueAsString(metadata);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to serialize escalation metadata.", e);
+        }
+    }
+
+    private Map<String, Object> deserializeMetadata(String json) {
+        if (json == null || json.isBlank()) {
+            return null;
+        }
+        try {
+            return objectMapper.readValue(json, METADATA_MAP_TYPE);
+        } catch (JsonProcessingException e) {
+            throw new IllegalStateException("Failed to deserialize escalation metadata.", e);
         }
     }
 

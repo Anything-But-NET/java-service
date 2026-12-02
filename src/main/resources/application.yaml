@@ -25,11 +25,15 @@ spring:
       group-id: java-metadata-group
       auto-offset-reset: earliest
       enable-auto-commit: false
+    producer:
+      key-serializer: org.apache.kafka.common.serialization.StringSerializer
+      value-serializer: org.apache.kafka.common.serialization.StringSerializer
 
 app:
   kafka:
     topics:
       ingestion: ${KAFKA_INGESTION_TOPIC:rag.documents.ingestion.v1}
+      escalation-status: ${KAFKA_ESCALATION_STATUS_TOPIC:copilot.escalations.status.v1}
   escalation:
     draft-ttl: ${ESCALATION_DRAFT_TTL:15m}
 
