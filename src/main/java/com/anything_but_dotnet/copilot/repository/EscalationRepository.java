@@ -1,6 +1,9 @@
 package com.anything_but_dotnet.copilot.repository;
 
 import com.anything_but_dotnet.copilot.entity.Escalation;
+import com.anything_but_dotnet.copilot.model.EscalationStatus;
+import org.springframework.data.domain.Page;
+import org.springframework.data.domain.Pageable;
 import org.springframework.data.jpa.repository.JpaRepository;
 import org.springframework.data.jpa.repository.JpaSpecificationExecutor;
 import org.springframework.data.jpa.repository.Query;
@@ -18,6 +21,19 @@ public interface EscalationRepository
         extends JpaRepository<Escalation, UUID>, JpaSpecificationExecutor<Escalation> {
     Optional<Escalation> findByQueryId(String queryId);
     List<Escalation> findByQueryIdIn(Collection<String> queryIds);
+
+    @Query("SELECT e FROM Escalation e WHERE LOWER(e.requesterEmail) = LOWER(:requesterEmail) ORDER BY e.createdAt DESC")
+    Page<Escalation> findByRequesterEmailOrderByCreatedAtDesc(
+            @Param("requesterEmail") String requesterEmail,
+            Pageable pageable
+    );
+
+    @Query("SELECT e FROM Escalation e WHERE LOWER(e.requesterEmail) = LOWER(:requesterEmail) AND e.status = :status ORDER BY e.createdAt DESC")
+    Page<Escalation> findByRequesterEmailAndStatusOrderByCreatedAtDesc(
+            @Param("requesterEmail") String requesterEmail,
+            @Param("status") EscalationStatus status,
+            Pageable pageable
+    );
 
     @Query(
             nativeQuery = true,
