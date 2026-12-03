@@ -6,6 +6,7 @@ import com.anything_but_dotnet.copilot.dto.UserEscalationItem;
 import com.anything_but_dotnet.copilot.dto.UserQuestionRequest;
 import com.anything_but_dotnet.copilot.dto.UserQuestionResponse;
 import com.anything_but_dotnet.copilot.dto.EscalationResponse;
+import com.anything_but_dotnet.copilot.dto.dashboard.DashboardCommonDto.PageResponse;
 import com.anything_but_dotnet.copilot.exception.GatewayExceptionHandler;
 import com.anything_but_dotnet.copilot.exception.RagGenerationException;
 import com.anything_but_dotnet.copilot.exception.NotFoundException;
@@ -288,62 +289,78 @@ class GenerationControllerTest {
     }
 
     @Test
-    void shouldReturnUserEscalationsWithoutAuthUsingDefaultAndCustomLimit() throws Exception {
+    void shouldReturnPaginatedUserEscalationsWithoutAuthUsingDefaultAndCustomParams() throws Exception {
         UUID esc1 = UUID.fromString("550e8400-e29b-41d4-a716-446655440001");
         UUID esc2 = UUID.fromString("550e8400-e29b-41d4-a716-446655440002");
         Instant created1 = Instant.parse("2026-12-01T18:00:00Z");
         Instant created2 = Instant.parse("2026-12-01T17:00:00Z");
         Instant resolved2 = Instant.parse("2026-12-01T17:30:00Z");
 
-        when(escalationService.getUserEscalations("oleh.pona@company.com", 20))
-                .thenReturn(List.of(
-                        new UserEscalationItem(
-                                esc1,
-                                "req-newest",
-                                "How do I request travel reimbursement?",
-                                EscalationStatus.PENDING,
-                                null,
-                                created1,
-                                created1,
-                                null
+        when(escalationService.getUserEscalations("oleh.pona@company.com", 0, 20, null))
+                .thenReturn(new PageResponse<>(
+                        List.of(
+                                new UserEscalationItem(
+                                        esc1,
+                                        "req-newest",
+                                        "How do I request travel reimbursement?",
+                                        EscalationStatus.PENDING,
+                                        null,
+                                        created1,
+                                        created1,
+                                        null
+                                ),
+                                new UserEscalationItem(
+                                        esc2,
+                                        "req-older",
+                                        "How to get internet compensation?",
+                                        EscalationStatus.RESOLVED,
+                                        "Submit the reimbursement form on SharePoint.",
+                                        created2,
+                                        resolved2,
+                                        resolved2
+                                )
                         ),
-                        new UserEscalationItem(
-                                esc2,
-                                "req-older",
-                                "How to get internet compensation?",
-                                EscalationStatus.RESOLVED,
-                                "Submit the reimbursement form on SharePoint.",
-                                created2,
-                                resolved2,
-                                resolved2
-                        )
+                        0,
+                        20,
+                        2,
+                        1
                 ));
 
         mockMvc.perform(get("/api/v1/chat/escalations")
                         .param("requester_email", "oleh.pona@company.com"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$[0].id").value(esc1.toString()))
-                .andExpect(jsonPath("$[0].query_id").value("req-newest"))
-                .andExpect(jsonPath("$[0].question_text").value("How do I request travel reimbursement?"))
-                .andExpect(jsonPath("$[0].status").value("PENDING"))
-                .andExpect(jsonPath("$[0].resolution_text").isEmpty())
-                .andExpect(jsonPath("$[0].created_at").value("2026-12-01T18:00:00Z"))
-                .andExpect(jsonPath("$[0].updated_at").value("2026-12-01T18:00:00Z"))
-                .andExpect(jsonPath("$[0].resolved_at").isEmpty())
-                .andExpect(jsonPath("$[1].id").value(esc2.toString()))
-                .andExpect(jsonPath("$[1].status").value("RESOLVED"))
-                .andExpect(jsonPath("$[1].resolution_text").value("Submit the reimbursement form on SharePoint."))
-                .andExpect(jsonPath("$[1].resolved_at").value("2026-12-01T17:30:00Z"));
+                .andExpect(jsonPath("$.page").value(0))
+                .andExpect(jsonPath("$.size").value(20))
+                .andExpect(jsonPath("$.total_elements").value(2))
+                .andExpect(jsonPath("$.total_pages").value(1))
+                .andExpect(jsonPath("$.items[0].id").value(esc1.toString()))
+                .andExpect(jsonPath("$.items[0].query_id").value("req-newest"))
+                .andExpect(jsonPath("$.items[0].question_text").value("How do I request travel reimbursement?"))
+                .andExpect(jsonPath("$.items[0].status").value("PENDING"))
+                .andExpect(jsonPath("$.items[0].resolution_text").isEmpty())
+                .andExpect(jsonPath("$.items[0].created_at").value("2026-12-01T18:00:00Z"))
+                .andExpect(jsonPath("$.items[0].updated_at").value("2026-12-01T18:00:00Z"))
+                .andExpect(jsonPath("$.items[0].resolved_at").isEmpty())
+                .andExpect(jsonPath("$.items[1].id").value(esc2.toString()))
+                .andExpect(jsonPath("$.items[1].status").value("RESOLVED"))
+                .andExpect(jsonPath("$.items[1].resolution_text").value("Submit the reimbursement form on SharePoint."))
+                .andExpect(jsonPath("$.items[1].resolved_at").value("2026-12-01T17:30:00Z"));
 
-        when(escalationService.getUserEscalations("oleh.pona@company.com", 5))
-                .thenReturn(List.of());
+        when(escalationService.getUserEscalations("oleh.pona@company.com", 1, 5, EscalationStatus.RESOLVED))
+                .thenReturn(new PageResponse<>(List.of(), 1, 5, 5, 1));
 
         mockMvc.perform(get("/api/v1/chat/escalations")
                         .param("requester_email", "oleh.pona@company.com")
-                        .param("limit", "5"))
+                        .param("page", "1")
+                        .param("size", "5")
+                        .param("status", "RESOLVED"))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$").isArray())
-                .andExpect(jsonPath("$.length()").value(0));
+                .andExpect(jsonPath("$.items").isArray())
+                .andExpect(jsonPath("$.items.length()").value(0))
+                .andExpect(jsonPath("$.page").value(1))
+                .andExpect(jsonPath("$.size").value(5))
+                .andExpect(jsonPath("$.total_elements").value(5))
+                .andExpect(jsonPath("$.total_pages").value(1));
     }
 
     @Test
@@ -354,18 +371,24 @@ class GenerationControllerTest {
 
         mockMvc.perform(get("/api/v1/chat/escalations")
                         .param("requester_email", "oleh.pona@company.com")
-                        .param("limit", "abc"))
+                        .param("size", "abc"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error_code").value("BAD_REQUEST"));
 
-        when(escalationService.getUserEscalations("oleh.pona@company.com", 0))
-                .thenThrow(new IllegalArgumentException("Query parameter 'limit' must be between 1 and 100."));
+        mockMvc.perform(get("/api/v1/chat/escalations")
+                        .param("requester_email", "oleh.pona@company.com")
+                        .param("status", "UNKNOWN"))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error_code").value("BAD_REQUEST"));
+
+        when(escalationService.getUserEscalations("oleh.pona@company.com", 0, 0, null))
+                .thenThrow(new IllegalArgumentException("Query parameter 'size' must be between 1 and 100."));
 
         mockMvc.perform(get("/api/v1/chat/escalations")
                         .param("requester_email", "oleh.pona@company.com")
-                        .param("limit", "0"))
+                        .param("size", "0"))
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.error_code").value("BAD_REQUEST"))
-                .andExpect(jsonPath("$.user_message").value("Query parameter 'limit' must be between 1 and 100."));
+                .andExpect(jsonPath("$.user_message").value("Query parameter 'size' must be between 1 and 100."));
     }
 }

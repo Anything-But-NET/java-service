@@ -311,20 +311,27 @@ public class EscalationService {
     }
 
     @Transactional(readOnly = true)
-    public List<UserEscalationItem> getUserEscalations(String requesterEmail, int limit) {
+    public PageResponse<UserEscalationItem> getUserEscalations(
+            String requesterEmail,
+            int page,
+            int size,
+            EscalationStatus status
+    ) {
         if (requesterEmail == null || requesterEmail.isBlank()) {
             throw new IllegalArgumentException("Query parameter 'requester_email' must not be blank.");
         }
-        if (limit < 1 || limit > 100) {
-            throw new IllegalArgumentException("Query parameter 'limit' must be between 1 and 100.");
+        if (page < 0) {
+            throw new IllegalArgumentException("Query parameter 'page' must be >= 0.");
         }
-        return escalationRepository.findByRequesterEmailOrderByCreatedAtDesc(
-                        requesterEmail.trim(),
-                        PageRequest.of(0, limit)
-                )
-                .stream()
-                .map(UserEscalationItem::from)
-                .toList();
+        if (size < 1 || size > 100) {
+            throw new IllegalArgumentException("Query parameter 'size' must be between 1 and 100.");
+        }
+        String normalizedEmail = requesterEmail.trim();
+        Pageable pageable = PageRequest.of(page, size);
+        var resultPage = status == null
+                ? escalationRepository.findByRequesterEmailOrderByCreatedAtDesc(normalizedEmail, pageable)
+                : escalationRepository.findByRequesterEmailAndStatusOrderByCreatedAtDesc(normalizedEmail, status, pageable);
+        return PageResponse.from(resultPage, UserEscalationItem::from);
     }
 
     @Transactional

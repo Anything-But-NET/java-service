@@ -720,7 +720,7 @@ class EscalationServiceTest {
     }
 
     @Test
-    void getUserEscalationsMapsResultsTrimsEmailAndValidatesInputs() {
+    void getUserEscalationsPaginatesFiltersByStatusTrimsEmailAndValidatesInputs() {
         UUID id1 = UUID.randomUUID();
         Escalation esc1 = Escalation.createPending(
                 id1,
@@ -734,24 +734,43 @@ class EscalationServiceTest {
 
         when(escalationRepository.findByRequesterEmailOrderByCreatedAtDesc(
                 eq("oleh.pona@company.com"),
-                argThat(p -> p.getPageNumber() == 0 && p.getPageSize() == 10)
-        )).thenReturn(List.of(esc1));
+                argThat(p -> p.getPageNumber() == 1 && p.getPageSize() == 10)
+        )).thenReturn(new PageImpl<>(List.of(esc1), org.springframework.data.domain.PageRequest.of(1, 10), 11));
 
-        List<UserEscalationItem> items = service.getUserEscalations("  oleh.pona@company.com  ", 10);
-        assertEquals(1, items.size());
-        assertEquals(id1, items.getFirst().id());
-        assertEquals("req-user-1", items.getFirst().queryId());
-        assertEquals("How to get internet compensation?", items.getFirst().questionText());
-        assertEquals(EscalationStatus.RESOLVED, items.getFirst().status());
-        assertEquals("See SharePoint.", items.getFirst().resolutionText());
-        assertEquals(fixedInstant, items.getFirst().createdAt());
-        assertEquals(fixedInstant.plusSeconds(60), items.getFirst().updatedAt());
-        assertEquals(fixedInstant.plusSeconds(60), items.getFirst().resolvedAt());
+        PageResponse<UserEscalationItem> page = service.getUserEscalations("  oleh.pona@company.com  ", 1, 10, null);
+        assertEquals(1, page.items().size());
+        assertEquals(1, page.page());
+        assertEquals(10, page.size());
+        assertEquals(11L, page.totalElements());
+        assertEquals(2, page.totalPages());
 
-        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("  ", 20));
-        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations(null, 20));
-        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("oleh.pona@company.com", 0));
-        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("oleh.pona@company.com", 101));
+        UserEscalationItem item = page.items().getFirst();
+        assertEquals(id1, item.id());
+        assertEquals("req-user-1", item.queryId());
+        assertEquals("How to get internet compensation?", item.questionText());
+        assertEquals(EscalationStatus.RESOLVED, item.status());
+        assertEquals("See SharePoint.", item.resolutionText());
+        assertEquals(fixedInstant, item.createdAt());
+        assertEquals(fixedInstant.plusSeconds(60), item.updatedAt());
+        assertEquals(fixedInstant.plusSeconds(60), item.resolvedAt());
+
+        when(escalationRepository.findByRequesterEmailAndStatusOrderByCreatedAtDesc(
+                eq("oleh.pona@company.com"),
+                eq(EscalationStatus.RESOLVED),
+                argThat(p -> p.getPageNumber() == 0 && p.getPageSize() == 20)
+        )).thenReturn(new PageImpl<>(List.of(esc1), org.springframework.data.domain.PageRequest.of(0, 20), 1));
+
+        PageResponse<UserEscalationItem> filtered = service.getUserEscalations(
+                "oleh.pona@company.com", 0, 20, EscalationStatus.RESOLVED
+        );
+        assertEquals(1, filtered.items().size());
+        assertEquals(1L, filtered.totalElements());
+
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("  ", 0, 20, null));
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations(null, 0, 20, null));
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("oleh.pona@company.com", -1, 20, null));
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("oleh.pona@company.com", 0, 0, null));
+        assertThrows(IllegalArgumentException.class, () -> service.getUserEscalations("oleh.pona@company.com", 0, 101, null));
     }
 
     @Test
