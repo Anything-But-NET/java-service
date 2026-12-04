@@ -19,6 +19,7 @@ import java.time.Clock;
 
 @Configuration
 @EnableScheduling
+@EnableConfigurationProperties(EscalationProperties.class)
 public class AppConfig {
 
     @Bean
