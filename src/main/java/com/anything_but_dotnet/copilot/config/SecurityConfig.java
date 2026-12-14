@@ -59,7 +59,7 @@ public class SecurityConfig {
                         .requestMatchers(HttpMethod.GET, "/api/v1/dash/documents/**").hasAuthority(DashboardOperatorAuthority.METADATA.getAuthority())
                         .requestMatchers(HttpMethod.GET, "/api/v1/dash/users/**").hasAuthority(DashboardOperatorAuthority.USERS.getAuthority())
                         .requestMatchers("/api/v1/dash/operators/**").hasAuthority(DashboardOperatorAuthority.OPERATORS.getAuthority())
-                        .requestMatchers("/api/v1/dash/escalations/**").hasAnyAuthority(DashboardOperatorAuthority.ESCALATIONS.getAuthority(), DashboardOperatorAuthority.OPERATORS.getAuthority())
+                        .requestMatchers("/api/v1/dash/escalations/**").hasAuthority(DashboardOperatorAuthority.ESCALATIONS.getAuthority())
                         .anyRequest().authenticated()
                 )
                 .addFilterBefore(jwtAuthFilter, UsernamePasswordAuthenticationFilter.class)
