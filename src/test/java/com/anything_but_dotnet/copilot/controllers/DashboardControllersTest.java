@@ -547,10 +547,11 @@ class DashboardControllersTest {
                 .andExpect(status().isOk())
                 .andExpect(jsonPath("$.status").value("IN_PROGRESS"));
 
-        // OPERATORS authority also has access for backward compatibility
+        // OPERATORS-only operator does not have access to escalations
         mockMvc.perform(get("/api/v1/dash/escalations/{id}", escalationId)
                         .header("Authorization", "Bearer " + operatorsJwt))
-                .andExpect(status().isOk());
+                .andExpect(status().isForbidden())
+                .andExpect(jsonPath("$.error_code").value("FORBIDDEN"));
 
         // LOGS-only operator is forbidden
         mockMvc.perform(get("/api/v1/dash/escalations")

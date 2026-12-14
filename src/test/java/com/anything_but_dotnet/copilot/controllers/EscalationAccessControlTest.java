@@ -106,7 +106,7 @@ class EscalationAccessControlTest {
     }
 
     @ParameterizedTest(name = "{0} may read escalation queue and context")
-    @EnumSource(value = DashboardOperatorAuthority.class, names = {"ESCALATIONS", "OPERATORS"})
+    @EnumSource(value = DashboardOperatorAuthority.class, names = {"ESCALATIONS"})
     void authorizedCallerReadsPrivateContext(DashboardOperatorAuthority authority) throws Exception {
         String bearer = token(DashboardOperatorStatus.ACTIVE, authority);
         mockMvc.perform(get(BASE).header("Authorization", "Bearer " + bearer))
@@ -134,7 +134,7 @@ class EscalationAccessControlTest {
     enum Caller {
         ANONYMOUS(401), MALFORMED_JWT(401), REFRESH_TOKEN(401),
         BLOCKED_EXPERT(403), BLOCKED_ADMIN(403), NO_AUTHORITY(403),
-        LOGS_ONLY(403), METADATA_ONLY(403), USERS_ONLY(403), ANALYTICS_ONLY(403), PROMPTS_ONLY(403);
+        LOGS_ONLY(403), METADATA_ONLY(403), USERS_ONLY(403), OPERATORS_ONLY(403), ANALYTICS_ONLY(403), PROMPTS_ONLY(403);
         final int expectedStatus;
         Caller(int expectedStatus) { this.expectedStatus = expectedStatus; }
     }
@@ -193,6 +193,7 @@ class EscalationAccessControlTest {
             case LOGS_ONLY -> token(DashboardOperatorStatus.ACTIVE, DashboardOperatorAuthority.LOGS);
             case METADATA_ONLY -> token(DashboardOperatorStatus.ACTIVE, DashboardOperatorAuthority.METADATA);
             case USERS_ONLY -> token(DashboardOperatorStatus.ACTIVE, DashboardOperatorAuthority.USERS);
+            case OPERATORS_ONLY -> token(DashboardOperatorStatus.ACTIVE, DashboardOperatorAuthority.OPERATORS);
             case ANALYTICS_ONLY -> token(DashboardOperatorStatus.ACTIVE, DashboardOperatorAuthority.ANALYTICS);
             case PROMPTS_ONLY -> token(DashboardOperatorStatus.ACTIVE, DashboardOperatorAuthority.PROMPTS);
         };
